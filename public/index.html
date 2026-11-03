@@ -913,6 +913,7 @@ const TABS = {
   coordinator: ['inventory_count', 'maint_orders'],
   housekeeping_orders: ['orders', 'amenities_inventory', 'cleaning_inventory'],
   linen_inventory: ['linen_inventory', 'linen_count'],
+  supply_counts: ['supply_scan'],
   admin: ['admin_dashboard', 'pack_list', 'pickup_today', 'daily_tasks', 'damage_log', 'bundles_needed', 'missing_cleans', 'pack_flags', 'pack_emergency', 'pack_productivity', 'cancelled_reservations', 'scan', 'overdue', 'status', 'homes', 'log', 'cleaners', 'amenities_inventory', 'cleaning_inventory', 'linen_count', 'store', 'orders', 'forecast', 'loaners', 'supply_scan', 'inventory_count', 'maint_orders', 'settings']
 };
 const TAB_LABELS = {
@@ -980,7 +981,7 @@ async function submitPin() {
     document.getElementById('login').style.display = 'none';
     document.getElementById('app').classList.add('on');
     document.getElementById('app').style.display = '';
-    const ROLE_ICONS = { admin:'Admin', maintenance:'Maintenance', coordinator:'Coordinator', inspector:'Inspector', warehouse:'Warehouse', manager:'Manager', store_manager:'Store Manager', housekeeping_orders:'Housekeeping Orders', linen_inventory:'Linen Inventory' };
+    const ROLE_ICONS = { admin:'Admin', maintenance:'Maintenance', coordinator:'Coordinator', inspector:'Inspector', warehouse:'Warehouse', manager:'Manager', store_manager:'Store Manager', housekeeping_orders:'Housekeeping Orders', linen_inventory:'Linen Inventory', supply_counts:'Maintenance Supply Counts' };
     document.getElementById('role-label').textContent = userRoles.map(r => ROLE_ICONS[r] || r).join(' + ');
     buildTabs();
     const defaultView = sessionStorage.getItem('defaultView');
@@ -1035,7 +1036,7 @@ function buildTabs() {
   // Which role's tabs come first shouldn't depend on checkbox display order —
   // always prioritize Admin (broadest view) then Manager (dashboard-first
   // role) ahead of any operational role someone might also have checked.
-  const ROLE_PRIORITY = ['admin', 'manager', 'warehouse', 'maintenance', 'coordinator', 'inspector', 'housekeeping_orders', 'linen_inventory'];
+  const ROLE_PRIORITY = ['admin', 'manager', 'warehouse', 'maintenance', 'coordinator', 'inspector', 'housekeeping_orders', 'linen_inventory', 'supply_counts'];
   const orderedRoles = [...userRoles].sort((a, b) => {
     const ai = ROLE_PRIORITY.indexOf(a); const bi = ROLE_PRIORITY.indexOf(b);
     return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
@@ -3231,7 +3232,7 @@ function checkPendingSupplyScan() {
   const pending = sessionStorage.getItem('pendingSupplyScan');
   if (!pending) return;
   sessionStorage.removeItem('pendingSupplyScan');
-  if (!userRoles.includes('maintenance') && !userRoles.includes('admin')) return;
+  if (!userRoles.includes('maintenance') && !userRoles.includes('admin') && !userRoles.includes('supply_counts')) return;
   setTimeout(() => { showTab('supply_scan'); setTimeout(() => { const id = parseInt(pending); if (id) openSupplyTxFromScan(id); }, 300); }, 300);
 }
 
@@ -7613,8 +7614,8 @@ async function loadStaffList() {
     staff = await fetch('/api/staff').then(r=>r.json());
   }
   if (!staff.length) { area.innerHTML = '<div class="empty">No staff members found. Click Reset to Master List to seed.</div>'; return; }
-  const ROLE_LABELS = { admin:'Admin', warehouse:'Warehouse', maintenance:'Maintenance', coordinator:'Coordinator', inspector:'Inspector', manager:'Manager', store_manager:'Store Manager', housekeeping_orders:'Housekeeping Orders', linen_inventory:'Linen Inventory' };
-  const roleOrder = ['admin','warehouse','maintenance','coordinator','inspector','housekeeping_orders','linen_inventory'];
+  const ROLE_LABELS = { admin:'Admin', warehouse:'Warehouse', maintenance:'Maintenance', coordinator:'Coordinator', inspector:'Inspector', manager:'Manager', store_manager:'Store Manager', housekeeping_orders:'Housekeeping Orders', linen_inventory:'Linen Inventory', supply_counts:'Maintenance Supply Counts' };
+  const roleOrder = ['admin','warehouse','maintenance','coordinator','inspector','housekeeping_orders','linen_inventory','supply_counts'];
   const byRole = {};
   staff.forEach(s => {
     (s.role||'').split(',').map(r=>r.trim()).filter(Boolean).forEach(r => {
@@ -7647,7 +7648,8 @@ function roleCheckboxes(selectedRoles) {
     {v:'warehouse', l:'Warehouse'}, {v:'maintenance', l:'Maintenance'},
     {v:'coordinator', l:'Coordinator'}, {v:'store_manager', l:'Store Manager'},
     {v:'inspector', l:'Inspector'}, {v:'housekeeping_orders', l:'Housekeeping Orders (place/receive/history — housekeeping only)'},
-    {v:'linen_inventory', l:'Linen Inventory (reorder status, loss & linen catalog)'}
+    {v:'linen_inventory', l:'Linen Inventory (reorder status, loss & linen catalog)'},
+    {v:'supply_counts', l:'Maintenance Supply Counts (on-hand counts & low stock)'}
   ];
   return roles.map(r => `<label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:400;text-transform:none;letter-spacing:normal;margin-bottom:6px;color:var(--gray-900)"><input type="checkbox" class="role-checkbox" value="${r.v}" ${selectedRoles.includes(r.v)?'checked':''} style="width:auto;margin:0"> ${r.l}</label>`).join('');
 }
