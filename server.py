@@ -127,7 +127,7 @@ def staff_role_list(staff):
     if not staff or not staff.get('role'): return []
     return [r.strip() for r in staff['role'].split(',') if r.strip()]
 
-VALID_ROLES = {'warehouse', 'maintenance', 'coordinator', 'inspector', 'admin', 'manager', 'store_manager', 'housekeeping_orders', 'linen_inventory'}
+VALID_ROLES = {'warehouse', 'maintenance', 'coordinator', 'inspector', 'admin', 'manager', 'store_manager', 'housekeeping_orders', 'linen_inventory', 'supply_counts'}
 
 # Which order module(s) each non-admin role may place orders for. Admin can
 # always place either module regardless of this map. A role not listed here
