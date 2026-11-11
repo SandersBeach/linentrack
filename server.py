@@ -47,6 +47,13 @@ ALERT_EMAIL          = 'accountingdepartment@sandersbeachrentals.com'
 HOUSEKEEPING_MANAGER = 'cassie@sandersbeachrentals.com'
 
 SENDGRID_API_KEY = os.environ.get('SENDGRID_API_KEY', '')
+# Microsoft 365 sending (free, uses SBR's own mailbox). When all three of
+# these are set in Railway, app email goes out through Microsoft Graph from
+# the FROM_EMAIL mailbox and SendGrid is no longer used. If any are missing,
+# the app falls back to SendGrid exactly as before.
+MS_TENANT_ID     = os.environ.get('MS_TENANT_ID', '').strip()
+MS_CLIENT_ID     = os.environ.get('MS_CLIENT_ID', '').strip()
+MS_CLIENT_SECRET = os.environ.get('MS_CLIENT_SECRET', '').strip()
 FROM_EMAIL = os.environ.get('FROM_EMAIL', 'info@sandersbeachrentals.com')
 ANTHROPIC_API_KEY = os.environ.get('ANTHROPIC_API_KEY', '')
 
@@ -127,7 +134,7 @@ def staff_role_list(staff):
     if not staff or not staff.get('role'): return []
     return [r.strip() for r in staff['role'].split(',') if r.strip()]
 
-VALID_ROLES = {'warehouse', 'maintenance', 'coordinator', 'inspector', 'admin', 'manager', 'store_manager', 'housekeeping_orders', 'linen_inventory', 'supply_counts'}
+VALID_ROLES = {'warehouse', 'maintenance', 'coordinator', 'inspector', 'admin', 'manager', 'store_manager', 'housekeeping_orders', 'linen_inventory'}
 
 # Which order module(s) each non-admin role may place orders for. Admin can
 # always place either module regardless of this map. A role not listed here
@@ -1175,12 +1182,87 @@ def init_db():
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+_ms_token_cache = {'token': None, 'expires': 0}
+_ms_token_lock = threading.Lock()
+
+def _ms_graph_enabled():
+    return bool(MS_TENANT_ID and MS_CLIENT_ID and MS_CLIENT_SECRET)
+
+def _ms_graph_token():
+    """Gets (and caches until shortly before expiry) an app-only access token
+    for Microsoft Graph using the client-credentials flow."""
+    import urllib.parse
+    with _ms_token_lock:
+        if _ms_token_cache['token'] and time.time() < _ms_token_cache['expires'] - 120:
+            return _ms_token_cache['token']
+        form = urllib.parse.urlencode({
+            'client_id': MS_CLIENT_ID,
+            'client_secret': MS_CLIENT_SECRET,
+            'scope': 'https://graph.microsoft.com/.default',
+            'grant_type': 'client_credentials',
+        }).encode('utf-8')
+        req = urllib.request.Request(
+            f'https://login.microsoftonline.com/{MS_TENANT_ID}/oauth2/v2.0/token',
+            data=form,
+            headers={'Content-Type': 'application/x-www-form-urlencoded'},
+            method='POST'
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+        _ms_token_cache['token'] = data['access_token']
+        _ms_token_cache['expires'] = time.time() + int(data.get('expires_in', 3600))
+        return _ms_token_cache['token']
+
+def _send_via_ms_graph(subject, body, recipients, html_body=None):
+    token = _ms_graph_token()
+    message = {
+        'subject': subject,
+        'body': {'contentType': 'HTML' if html_body else 'Text',
+                 'content': html_body if html_body else body},
+        'toRecipients': [{'emailAddress': {'address': r}} for r in recipients],
+    }
+    payload = json.dumps({'message': message, 'saveToSentItems': False}).encode('utf-8')
+    import urllib.parse
+    req = urllib.request.Request(
+        f'https://graph.microsoft.com/v1.0/users/{urllib.parse.quote(FROM_EMAIL)}/sendMail',
+        data=payload,
+        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+        method='POST'
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status
+
 def send_email(subject, body, to=ALERT_EMAIL, html_body=None):
-    print(f'[EMAIL ATTEMPT] {subject} | key_present={bool(SENDGRID_API_KEY)} | from={FROM_EMAIL}', flush=True)
+    recipients = [to] if isinstance(to, str) else list(to)
+    recipients = [r for r in recipients if r]
+    if not recipients:
+        print(f'[EMAIL SKIPPED - no recipients] {subject}', flush=True); return False
+
+    # Preferred: Microsoft 365 (SBR's own mailbox, no per-email cost).
+    if _ms_graph_enabled():
+        print(f'[EMAIL ATTEMPT] {subject} | via=Microsoft365 | from={FROM_EMAIL}', flush=True)
+        try:
+            status = _send_via_ms_graph(subject, body, recipients, html_body)
+            print(f'[EMAIL SENT] {subject} -> {recipients} (Microsoft365 status {status})', flush=True)
+            return True
+        except urllib.error.HTTPError as e:
+            try:
+                error_body = e.read().decode('utf-8')
+            except Exception:
+                error_body = '(could not read response body)'
+            if e.code == 401:
+                _ms_token_cache['token'] = None  # force a fresh token next time
+            print(f'[EMAIL ERROR] {subject}: Microsoft365 HTTP {e.code} — {error_body}', flush=True)
+            return False
+        except Exception as e:
+            import traceback; print(f'[EMAIL ERROR] {subject}: Microsoft365 {e}', flush=True); traceback.print_exc()
+            return False
+
+    # Fallback: SendGrid (only used if the Microsoft 365 variables aren't set).
+    print(f'[EMAIL ATTEMPT] {subject} | via=SendGrid | key_present={bool(SENDGRID_API_KEY)} | from={FROM_EMAIL}', flush=True)
     if not SENDGRID_API_KEY:
         print(f'[EMAIL SKIPPED - no API key] {subject}', flush=True); return False
     try:
-        recipients = [to] if isinstance(to, str) else to
         to_list = [{'email': r} for r in recipients]
         content = [{'type': 'text/plain', 'value': body}]
         if html_body:
