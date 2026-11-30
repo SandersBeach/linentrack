@@ -905,16 +905,16 @@ let _ordersViewMode = 'pending';
 let _placeOrderItems = [];
 
 const TABS = {
-  warehouse: ['warehouse_home', 'pickup_today', 'pack_list', 'daily_tasks', 'damage_log', 'bundles_needed', 'pack_flags', 'scan', 'overdue', 'status', 'homes', 'weekly_inventory', 'orders', 'cleaner_codes', 'store'],
+  warehouse: ['warehouse_home', 'pickup_today', 'pack_list', 'pack_history', 'daily_tasks', 'damage_log', 'bundles_needed', 'pack_flags', 'scan', 'overdue', 'status', 'homes', 'weekly_inventory', 'orders', 'cleaner_codes', 'store'],
   maintenance: ['loaners', 'supply_scan', 'inventory_count', 'maint_orders'],
   inspector: ['weekly_inventory', 'store'],
-  manager: ['admin_dashboard', 'pack_productivity', 'pack_emergency', 'cancelled_reservations', 'linen_count'],
+  manager: ['admin_dashboard', 'pack_history', 'pack_productivity', 'pack_emergency', 'cancelled_reservations', 'linen_count'],
   store_manager: ['store'],
   coordinator: ['inventory_count', 'maint_orders'],
   housekeeping_orders: ['orders', 'amenities_inventory', 'cleaning_inventory'],
   linen_inventory: ['linen_inventory', 'linen_count'],
   supply_counts: ['supply_scan'],
-  admin: ['admin_dashboard', 'pack_list', 'pickup_today', 'daily_tasks', 'damage_log', 'bundles_needed', 'missing_cleans', 'pack_flags', 'pack_emergency', 'pack_productivity', 'cancelled_reservations', 'scan', 'overdue', 'status', 'homes', 'log', 'cleaners', 'amenities_inventory', 'cleaning_inventory', 'linen_count', 'store', 'orders', 'forecast', 'loaners', 'supply_scan', 'inventory_count', 'maint_orders', 'settings']
+  admin: ['admin_dashboard', 'pack_list', 'pickup_today', 'pack_history', 'daily_tasks', 'damage_log', 'bundles_needed', 'missing_cleans', 'pack_flags', 'pack_emergency', 'pack_productivity', 'cancelled_reservations', 'scan', 'overdue', 'status', 'homes', 'log', 'cleaners', 'amenities_inventory', 'cleaning_inventory', 'linen_count', 'store', 'orders', 'forecast', 'loaners', 'supply_scan', 'inventory_count', 'maint_orders', 'settings']
 };
 const TAB_LABELS = {
   warehouse_home: 'Daily Priorities',
@@ -936,6 +936,7 @@ const TAB_LABELS = {
   store: 'SBR Store',
   pack_list: 'Pack List',
   pickup_today: 'To Be Picked Up Today',
+  pack_history: 'Pack History',
   cancelled_reservations: 'Cancelled Reservations',
   daily_tasks: 'Daily Tasks',
   damage_log: 'Damage Log',
@@ -1286,6 +1287,7 @@ const MODULE_NAMES = {
   store: 'Inventory Counts',
   pack_list: 'Warehouse',
   pickup_today: 'Warehouse',
+  pack_history: 'Warehouse',
   cancelled_reservations: 'Warehouse',
   missing_cleans: 'Warehouse',
   daily_tasks: 'Warehouse',
@@ -1326,6 +1328,7 @@ function showTab(t) {
     store: renderStore,
     pack_list: renderPackList,
     pickup_today: renderPickupToday,
+    pack_history: renderPackHistory,
     cancelled_reservations: renderCancelledReservations,
     daily_tasks: renderDailyTasks,
     damage_log: renderDamageLog,
@@ -4465,18 +4468,42 @@ async function renderPendingOrders() {
 }
 
 function openReceiveModal(orderId) {
-  fetch(`/api/orders/${orderId}`).then(r=>r.json()).then(order => {
-    const rows = order.items.map(it => `
+  fetch(`/api/orders/${orderId}`).then(r=>r.json()).then(async order => {
+    // Inventory list for the "Adds to inventory" picker on each line. A line
+    // only changes stock if it's linked to an inventory item — this makes
+    // that visible (and fixable) right at receiving time.
+    let invItems = [];
+    try {
+      invItems = await fetch(order.module === 'housekeeping' ? '/api/hk-supplies' : '/api/supplies').then(r => r.json());
+      if (!Array.isArray(invItems)) invItems = [];
+    } catch (e) { invItems = []; }
+    const norm = v => (v || '').trim().toLowerCase();
+    const sorted = [...invItems].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    const rows = order.items.map(it => {
+      // Already linked when ordered → keep it. Otherwise pre-pick only an
+      // exact name match; anything else is left for staff to choose.
+      const exact = invItems.find(i => norm(i.name) === norm(it.item_name));
+      const sel = it.matched_supply_id || (exact ? exact.id : '');
+      return `
       <div class="count-row" style="flex-wrap:wrap;gap:6px">
         <div class="count-row-left">
-          <div style="font-size:13px;font-weight:500">${it.item_name}</div>
-          <div style="font-size:11px;color:var(--gray-400)">Expected: ${it.expected_units} ${it.unit_label}</div>
+          <div style="font-size:13px;font-weight:500">${_plEsc(it.item_name)}</div>
+          <div style="font-size:11px;color:var(--gray-400)">Expected: ${it.expected_units} ${_plEsc(it.unit_label)}</div>
         </div>
         <div class="count-row-right">
           <input class="count-input" type="number" min="0" id="recv-${it.id}" value="${it.expected_units}" style="width:90px">
         </div>
+        <div style="width:100%">
+          <label style="font-size:11px;margin:2px 0">Adds to inventory</label>
+          <select id="recv-link-${it.id}" onchange="document.getElementById('recv-linkwarn-${it.id}').style.display=this.value?'none':'block'" style="font-size:12px;padding:5px 8px">
+            <option value="">— Don't add to inventory —</option>
+            ${sorted.map(i => `<option value="${i.id}" ${String(sel) === String(i.id) ? 'selected' : ''}>${_plEsc(i.name)} (${_plEsc(i.unit)}) · ${i.quantity} on hand</option>`).join('')}
+          </select>
+          <div id="recv-linkwarn-${it.id}" style="display:${sel ? 'none' : 'block'};font-size:11px;color:var(--amber);font-weight:600;margin-top:2px">Not linked — inventory won't change for this item. Pick it above if it should.</div>
+        </div>
         <input type="text" id="recv-note-${it.id}" placeholder="Notes (e.g. 2 arrived damaged)" style="width:100%;font-size:12px;margin-top:2px;padding:5px 8px">
-      </div>`).join('');
+      </div>`;
+    }).join('');
     const modal = document.createElement('div');
     modal.className = 'modal-overlay';
     modal.id = 'modal-receive-order';
@@ -4503,7 +4530,8 @@ async function submitReceiveOrder(orderId) {
   const items = order.items.map(it => ({
     id: it.id,
     received_units: parseInt(document.getElementById(`recv-${it.id}`)?.value || it.expected_units),
-    notes: document.getElementById(`recv-note-${it.id}`)?.value?.trim() || ''
+    notes: document.getElementById(`recv-note-${it.id}`)?.value?.trim() || '',
+    ...(document.getElementById(`recv-link-${it.id}`) ? { matched_supply_id: document.getElementById(`recv-link-${it.id}`).value } : {})
   }));
   const orderNotes = document.getElementById('recv-order-notes')?.value?.trim() || '';
   const res = await fetch(`/api/orders/${orderId}/receive`, {
@@ -4513,11 +4541,14 @@ async function submitReceiveOrder(orderId) {
   const data = await res.json();
   if (data.error) { notify(data.error); return; }
   document.getElementById('modal-receive-order')?.remove();
-  if (data.has_discrepancy) {
-    notify("Order received, but some quantities didn't match what was expected. This has been flagged for review.");
-  } else {
-    notify('Order received! Inventory has been updated.');
-  }
+  // Say exactly what changed, instead of always claiming inventory updated.
+  const unlinked = data.unlinked || [];
+  let msg = data.has_discrepancy
+    ? "Order received, but some quantities didn't match what was expected. This has been flagged for review."
+    : 'Order received!';
+  if (data.updated_count) msg += ` Inventory updated for ${data.updated_count} item${data.updated_count !== 1 ? 's' : ''}.`;
+  if (unlinked.length) msg += ` Not added to inventory: ${unlinked.join(', ')}.`;
+  notify(msg);
   renderPendingOrders();
 }
 
@@ -5929,9 +5960,81 @@ async function renderBundlesNeeded(gen) {
 
 function setBundlesDays(n) { _bundlesDays = n; showTab('bundles_needed'); }
 
+// ── Breezeway Sync Now bar (Pack List + To Be Picked Up Today) ──────────────
+// Lets warehouse staff pull the latest from Breezeway between hourly syncs.
+// The server refuses overlapping runs and anything within 2 minutes of the
+// last sync, so repeated taps are harmless.
+let _bwSync = null;
+let _bwSyncPoll = null;
+function bwSyncBarHtml() {
+  const s = _bwSync || {};
+  let text = 'Breezeway sync';
+  if (s.running) text = 'Syncing with Breezeway…';
+  else if (s.last_finished_label) text = `Breezeway last synced ${s.last_finished_label}`;
+  return `<div id="bw-sync-bar" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+    <span class="row-sub">${text}</span>
+    <button class="btn btn-ghost btn-sm" onclick="staffSyncNow()"${s.running ? ' disabled' : ''}><i class="ic" data-lucide="refresh-cw"></i> ${s.running ? 'Syncing…' : 'Sync Now'}</button>
+  </div>`;
+}
+function updateBwSyncBar() {
+  const el = document.getElementById('bw-sync-bar');
+  if (el) el.outerHTML = bwSyncBarHtml();
+}
+async function refreshBwSyncStatus() {
+  try {
+    _bwSync = await fetch('/api/breezeway/sync-status').then(r => r.json());
+    updateBwSyncBar();
+    if (_bwSync.running) startBwSyncPoll();
+  } catch (e) { /* bar just keeps its last text */ }
+}
+function startBwSyncPoll() {
+  if (_bwSyncPoll) return;
+  const tab = currentTab;
+  _bwSyncPoll = setInterval(async () => {
+    try {
+      _bwSync = await fetch('/api/breezeway/sync-status').then(r => r.json());
+    } catch (e) { return; }
+    if (_bwSync.running) { updateBwSyncBar(); return; }
+    clearInterval(_bwSyncPoll); _bwSyncPoll = null;
+    notify(_bwSync.last_error_count ? 'Breezeway sync finished with some issues — an admin can check Settings.' : 'Synced with Breezeway.');
+    // Reload the screen so the new data shows (only if they're still on it).
+    if (currentTab === tab) showTab(currentTab); else updateBwSyncBar();
+  }, 5000);
+}
+async function staffSyncNow() {
+  try {
+    const res = await fetch('/api/breezeway/sync-now-staff', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ staff_name: _currentStaffName })
+    });
+    const data = await res.json();
+    if (!res.ok) { notify(data.error || 'Could not start a sync — try again in a minute.'); return; }
+    _bwSync = data;
+    if (data.status === 'recent') {
+      const m = data.minutes_since;
+      notify(`Already synced ${m ? m + ' minute' + (m !== 1 ? 's' : '') + ' ago' : 'just now'} — you're up to date.`);
+      updateBwSyncBar();
+      return;
+    }
+    if (data.status === 'running') notify('A sync is already running — this screen will refresh when it finishes.');
+    _bwSync.running = true;
+    updateBwSyncBar();
+    startBwSyncPoll();
+  } catch (e) {
+    notify('Could not reach the server — try again.');
+  }
+}
+
 async function renderPickupToday(gen) {
-  const data = await fetch('/api/pickup-today').then(r => r.json());
+  const [data, cleaners] = await Promise.all([
+    fetch('/api/pickup-today').then(r => r.json()),
+    fetch('/api/cleaners').then(r => r.json()).catch(() => [])
+  ]);
   if (_stale(gen)) return;
+  // The Swap Cleaner pop-up reads its cleaner list from packListState, which
+  // is otherwise only filled in on the Pack List tab.
+  if (Array.isArray(cleaners) && cleaners.length) packListState.cleaners = cleaners;
+  refreshBwSyncStatus();
   renderPickupTodayBody(data);
 
   if (_pickupTodayRefreshTimer) clearInterval(_pickupTodayRefreshTimer);
@@ -5950,7 +6053,7 @@ function renderPickupTodayBody(data) {
   let html = `<div style="margin-bottom:0.85rem">
     <div style="font-family:var(--font-serif);font-size:22px;color:var(--gray-900)">To Be Picked Up Today</div>
     <div class="eyebrow" style="margin-top:2px">Everything packed for today's clean — ${fullyGone} of ${props.length} properties fully picked up</div>
-  </div>`;
+  </div>` + bwSyncBarHtml();
   if (!props.length) {
     html += `<div class="empty">Nothing packed for today's clean yet.</div>`;
   } else {
@@ -5961,7 +6064,17 @@ function renderPickupTodayBody(data) {
             <div class="row-title">${p.property_name}</div>
             <div class="row-sub">${p.cleaner_names.join(', ')} · ${p.picked_up_count} of ${p.total_bags} bag${p.total_bags !== 1 ? 's' : ''} picked up</div>
           </div>
-          <span class="badge ${p.all_picked_up ? 'badge-ok' : 'badge-out'}">${p.all_picked_up ? 'All picked up' : 'Still here'}</span>
+          <div style="text-align:right">
+            <span class="badge ${p.all_picked_up ? 'badge-ok' : 'badge-out'}">${p.all_picked_up ? 'All picked up' : 'Still here'}</span>
+            ${!p.all_picked_up && p.pack_date ? (() => {
+              // Same escaping as packCard: addresses can contain quotes.
+              const a = (p.address || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
+              const cur = p.cleaner_names.length === 1 ? p.cleaner_names[0] : '';
+              const curJs = cur.replace(/'/g, "\\'").replace(/"/g, '&quot;');
+              const label = (cur === 'Unassigned' || !cur) ? 'Assign Cleaner' : 'Swap Cleaner';
+              return `<div style="margin-top:6px"><button class="btn btn-ghost btn-sm" onclick="openSwapCleanerModal('${a}','${p.pack_date}','${curJs}')">${label}</button></div>`;
+            })() : ''}
+          </div>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
           ${p.bags.map(b => `<span class="badge ${b.status === 'out' ? 'badge-ok' : 'badge-out'}">${b.bag_id}${b.status === 'out' ? ' — picked up' : ' — still here'}</span>`).join('')}
@@ -5969,6 +6082,52 @@ function renderPickupTodayBody(data) {
       </div>`).join('');
   }
   document.getElementById('main-content').innerHTML = html;
+}
+
+// ── Pack History ─────────────────────────────────────────────────────────────
+// Read-only look back at what was packed, grouped by the day it was packed.
+let _packHistory = null;
+async function renderPackHistory(gen) {
+  const data = await fetch('/api/pack-list/history?days=10').then(r => r.json());
+  if (_stale(gen)) return;
+  _packHistory = data;
+  document.getElementById('main-content').innerHTML = `<div style="margin-bottom:0.85rem">
+      <div style="font-family:var(--font-serif);font-size:22px;color:var(--gray-900)">Pack History</div>
+      <div class="eyebrow" style="margin-top:2px">Everything packed in the last ${data.days} days — newest first</div>
+    </div>
+    <div class="search-row"><input type="text" id="ph-q" placeholder="Search property, cleaner, packer, or bag..." oninput="renderPackHistoryBody()" /></div>
+    <div id="ph-body"></div>`;
+  renderPackHistoryBody();
+}
+function renderPackHistoryBody() {
+  const el = document.getElementById('ph-body');
+  if (!el || !_packHistory) return;
+  const q = (document.getElementById('ph-q')?.value || '').trim().toLowerCase();
+  const packs = (_packHistory.packs || []).filter(p => !q || [p.property_name, p.cleaner_name, p.packed_by, ...p.bags.map(b => b.bag_id)]
+    .some(v => (v || '').toLowerCase().includes(q)));
+  if (!packs.length) { el.innerHTML = `<div class="empty">${q ? 'Nothing matches that search.' : 'Nothing packed in this period.'}</div>`; return; }
+  const byDay = {};
+  packs.forEach(p => { (byDay[p.packed_day] = byDay[p.packed_day] || []).push(p); });
+  const shortDate = d => d ? new Date(d + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }) : '';
+  const time12 = t => { if (!t) return ''; const [h, m] = t.split(':').map(Number); return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+  const chip = b => {
+    const map = { waiting: ['badge-warn', 'waiting'], out: ['badge-out', 'with cleaner'], returned: ['badge-in', 'returned'] };
+    const [cls, label] = map[b.status] || ['badge-count', b.status];
+    return `<span class="badge ${cls}">${_plEsc(b.bag_id)} — ${label}</span>`;
+  };
+  el.innerHTML = Object.keys(byDay).sort().reverse().map(day => `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px">
+        <div style="font-weight:600;font-size:15px">${humanDate(day)}</div>
+        <span class="badge badge-count">${byDay[day].length} packed</span>
+      </div>
+      ${byDay[day].map(p => `
+        <div style="padding:8px 0;border-top:1px solid var(--gray-100)">
+          <div class="row-title">${_plEsc(p.property_name)}${p.is_emergency ? ' <span class="badge badge-warn" style="margin-left:6px">Last-minute add</span>' : ''}</div>
+          <div class="row-sub">For ${p.cleaner_name === 'Unassigned' ? '<strong style="color:var(--amber)">Unassigned</strong>' : _plEsc(p.cleaner_name)} · packed by ${_plEsc(p.packed_by)} at ${time12(p.packed_time)}${p.clean_date ? ' · clean ' + shortDate(p.clean_date) : ''}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">${p.bags.map(chip).join('')}</div>
+        </div>`).join('')}
+    </div>`).join('');
 }
 
 async function renderCancelledReservations(gen) {
@@ -6629,6 +6788,7 @@ async function renderPackList(gen) {
   const shortages = await shortRes.json();
   if (_stale(gen)) return;
   renderPackListBody(invTask, shortages);
+  refreshBwSyncStatus();
 
   if (_packListRefreshTimer) clearInterval(_packListRefreshTimer);
   _packListRefreshTimer = setInterval(async () => {
@@ -6681,7 +6841,9 @@ function showPropertyDetail(address, packDate) {
   let dateLine = p.pack_date ? formatDueDate(p.pack_date, p.packed) : '';
   let body = `<div style="text-align:center;margin-bottom:1rem">
     <div style="font-size:24px;font-weight:700">${p.property_name}</div>
+    ${p.clean_type ? `<div style="margin:4px 0">${cleanTypeBadge(p.clean_type)}</div>` : ''}
     ${dateLine}
+    ${followUpLines(p, true)}
   </div>`;
   if (f) {
     const box = (val, label) => `<div class="card" style="text-align:center;padding:14px;cursor:pointer" onclick="toggleDetailBox(this)" data-packed="0"><div style="font-size:28px">${val}</div><div class="row-sub">${label}</div></div>`;
@@ -6730,6 +6892,22 @@ function closePropertyDetail() {
   document.getElementById('modal-property-detail').style.display = 'none';
 }
 
+// Pack-list designations: what kind of clean this bag is for (from the
+// Breezeway task title), and any follow-up clean (e.g. next-day deep clean)
+// that shares this same bag. Text comes from Breezeway, so it's escaped.
+function _plEsc(t) {
+  return String(t == null ? '' : t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function cleanTypeBadge(t) {
+  if (!t) return '';
+  const cls = {'Deep Clean':'badge-in','Partial':'badge-count','Callback':'badge-warn','Cancellation':'badge-out'}[t] || 'badge-count';
+  return `<span class="badge ${cls}" style="margin-left:6px;vertical-align:middle">${_plEsc(t)}</span>`;
+}
+function followUpLines(p, centered) {
+  if (!p.follow_ups || !p.follow_ups.length) return '';
+  return p.follow_ups.map(fu => `<div class="row-sub" style="color:var(--teal-dark);font-weight:600${centered ? ';text-align:center' : ''}">+ ${_plEsc(fu.clean_type || 'Clean')} ${humanDate(fu.date)} — same linen, no extra bag</div>`).join('');
+}
+
 function packCard(p, showDate) {
   const f = p.formula;
   let dateLine = '';
@@ -6747,8 +6925,9 @@ function packCard(p, showDate) {
     ${p.is_emergency ? '<div class="badge badge-warn" style="margin-bottom:6px"><i class="ic" data-lucide="zap"></i> Last-minute add</div>' : ''}
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <div style="cursor:pointer" onclick="showPropertyDetail('${addrJs}','${p.pack_date}')">
-        <div class="row-title" style="font-weight:600">${p.property_name} <span class="row-hint">tap to enlarge</span></div>
+        <div class="row-title" style="font-weight:600">${p.property_name}${cleanTypeBadge(p.clean_type)} <span class="row-hint">tap to enlarge</span></div>
         ${dateLine}
+        ${followUpLines(p)}
         ${f ? `<div class="row-sub">${formulaSummaryLine(f)}</div>` : `<div class="row-sub" style="color:var(--coral-dark)">No packing formula on file for this property</div>`}
       </div>
       <div style="text-align:right">
@@ -6801,7 +6980,7 @@ function renderPackListBody(invTask, shortages) {
 
   const unacked = packListState.properties.filter(p => p.is_emergency && p.emergency_id && !p.emergency_acked_by.includes(_currentStaffName));
 
-  let html = '';
+  let html = bwSyncBarHtml();
   if (shortages && shortages.length) {
     html += `<div class="card" style="background:#FAECE7;border-color:#D85A30">
       <div class="card-title" style="color:var(--coral-dark)"><i class="ic" data-lucide="package"></i> Packed Bag Short (${shortages.length})</div>
@@ -6855,6 +7034,10 @@ function renderPackListBody(invTask, shortages) {
       </div>
       ${total ? `<div style="background:var(--gray-100);border-radius:6px;height:6px;overflow:hidden;margin-bottom:10px"><div style="height:100%;background:var(--teal);width:${pct}%"></div></div>` : ''}
       <div>${d.properties.map(p => packCard(p, false)).join('')}</div>
+      ${(d.no_bag || []).length ? `<div style="margin-top:8px;border-top:1px dashed var(--gray-200);padding-top:8px">
+        <div class="row-sub" style="font-weight:600;margin-bottom:4px">No bag needed</div>
+        ${d.no_bag.map(n => `<div class="row-sub">${_plEsc(n.property_name)}${cleanTypeBadge(n.kind)} <span style="color:var(--gray-400)">clean ${humanDate(n.clean_date)}${n.kind === 'Cancellation' ? ' · reservation cancelled, Breezeway task still open' : ''}</span></div>`).join('')}
+      </div>` : ''}
     </div>`;
   }).join('');
 }
@@ -7033,7 +7216,8 @@ async function submitSwapCleaner() {
   let msg = (data.old_cleaner === 'Unassigned') ? `Assigned to ${data.new_cleaner}.` : `Reassigned from ${data.old_cleaner} to ${data.new_cleaner}.`;
   if (data.already_gone && data.already_gone.length) msg += ` Note: ${data.already_gone.join(', ')} already picked up by ${data.old_cleaner} — left as is.`;
   notify(msg);
-  showTab('pack_list');
+  // Refresh whichever screen it was opened from (Pack List or To Be Picked Up Today).
+  showTab(currentTab || 'pack_list');
 }
 
 async function ackEmergency(id) {
