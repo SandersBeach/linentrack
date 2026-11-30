@@ -6788,6 +6788,16 @@ def compute_pack_schedule(window_start, window_end, notices=None):
         arrivals = sorted(set(s['arrive_d'] for s in stays))
         source_key = address
         cleans = sorted(cleans_by_address.get(address, []), key=lambda c: c['assignment_date'])
+        # Stays at this address (cancelled ones excluded). A clean scheduled
+        # inside a stay — from the guest's arrival day to the day before
+        # they leave — is a pre-arrival or mid-stay clean (e.g. a deep clean with guests in the
+        # house), never a misdated turnover. Without this, the checkout loop
+        # below grabbed it as the "nearest mismatched clean" for that stay's
+        # checkout, flagged it for review, and the orphan fallback then
+        # skipped it — so it never reached the pack list at all
+        # (397 Needlerush: guest 11/30-12/5, deep clean 12/3).
+        occupied_ranges = [(s['arrive_d'], s['depart_d']) for s in stays
+                           if (address, s['depart_d'].isoformat()) not in cancelled_pairs]
 
         # Nothing at all under this exact address string in the cleaning-task
         # feed. Rather than reporting that as a problem, check whether the
@@ -6814,6 +6824,12 @@ def compute_pack_schedule(window_start, window_end, notices=None):
                 if c_date >= checkout and (next_arrival is None or c_date <= next_arrival):
                     match = c
                     break
+                if any(arr <= c_date < dep for arr, dep in occupied_ranges):
+                    # Falls within a stay (its arrival day up to the day
+                    # before checkout): can't be a turnover clean for a
+                    # checkout — a pre-arrival or mid-stay clean. Leave it
+                    # for the orphan fallback, which packs it on its own day.
+                    continue
                 mismatched.append((c, c_date))
 
             if match:
