@@ -3634,7 +3634,7 @@ def parse_receipt():
 BREEZEWAY_CLIENT_ID = os.environ.get('BREEZEWAY_CLIENT_ID', '')
 BREEZEWAY_CLIENT_SECRET = os.environ.get('BREEZEWAY_CLIENT_SECRET', '')
 BREEZEWAY_BASE = 'https://api.breezeway.io/public'
-BREEZEWAY_SYNC_INTERVAL_SECONDS = 4 * 60 * 60  # every 4 hours — safety-net reconciliation;
+BREEZEWAY_SYNC_INTERVAL_SECONDS = 60 * 60  # every hour (was 4h) — safety-net reconciliation;
                                                  # real-time changes flow through the webhook below
 BREEZEWAY_WEBHOOK_SECRET = os.environ.get('BREEZEWAY_WEBHOOK_SECRET', '')
 APP_BASE_URL = os.environ.get('APP_BASE_URL', 'https://sbrlinens.up.railway.app')
@@ -4006,14 +4006,78 @@ def run_breezeway_sync():
               f"{result['properties']} properties, {result['reservations']} reservations, {result['assignments']} assignments, {len(result['errors'])} errors")
     return result
 
+# Only one Breezeway sync at a time, whoever starts it (hourly loop, admin
+# Settings button, or the warehouse Sync Now button). Two overlapping runs
+# would each ask Breezeway for a sign-in token, and Breezeway only allows one
+# of those a minute. The app runs as a single process (Procfile: python
+# server.py), so an in-memory lock is enough. State resets on deploy, which
+# is fine: the loop syncs immediately on startup anyway.
+_bw_sync_lock = threading.Lock()
+_bw_sync_state = {'running': False, 'started_by': None, 'last_finished_ts': None,
+                  'last_finished_label': None, 'last_error_count': 0}
+BREEZEWAY_STAFF_SYNC_COOLDOWN_SECONDS = 120  # warehouse button: no re-run within 2 min of the last sync
+
+def run_breezeway_sync_exclusive(started_by='System'):
+    """run_breezeway_sync, but skipped (returns None) if one is already
+    running. Records when it last finished for the Sync Now bar."""
+    if not _bw_sync_lock.acquire(blocking=False):
+        return None
+    result = None
+    try:
+        _bw_sync_state['running'] = True
+        _bw_sync_state['started_by'] = started_by
+        result = run_breezeway_sync()
+        return result
+    finally:
+        now_c = datetime.now(pytz.utc).astimezone(CENTRAL)
+        _bw_sync_state['running'] = False
+        _bw_sync_state['last_finished_ts'] = time.time()
+        _bw_sync_state['last_finished_label'] = now_c.strftime('%-I:%M %p')
+        _bw_sync_state['last_error_count'] = len(result['errors']) if result else 1
+        _bw_sync_lock.release()
+
+def _bw_sync_public():
+    last = _bw_sync_state['last_finished_ts']
+    return {'running': _bw_sync_state['running'],
+            'last_finished_label': _bw_sync_state['last_finished_label'],
+            'minutes_since': int((time.time() - last) // 60) if last else None,
+            'last_error_count': _bw_sync_state['last_error_count']}
+
+@app.route('/api/breezeway/sync-status', methods=['GET'])
+def breezeway_sync_status():
+    """For the Sync Now bar on Pack List / To Be Picked Up Today."""
+    return jsonify(_bw_sync_public())
+
+@app.route('/api/breezeway/sync-now-staff', methods=['POST'])
+def breezeway_sync_now_staff():
+    """Warehouse-facing Sync Now. Starts the sync in the background and
+    returns right away (a full sync can take a minute or more); the page
+    polls /api/breezeway/sync-status and refreshes when it's done. Refuses
+    politely if a sync is already running or one finished in the last 2
+    minutes, so repeated taps can't trip Breezeway's sign-in limit."""
+    data = request.json or {}
+    st = current_staff()
+    who = (st or {}).get('name') or (data.get('staff_name') or '').strip() or 'Staff'
+    if _bw_sync_state['running']:
+        return jsonify({'status': 'running', **_bw_sync_public()})
+    last = _bw_sync_state['last_finished_ts']
+    if last and time.time() - last < BREEZEWAY_STAFF_SYNC_COOLDOWN_SECONDS:
+        return jsonify({'status': 'recent', **_bw_sync_public()})
+    threading.Thread(target=run_breezeway_sync_exclusive, args=(who,), daemon=True).start()
+    log_audit('Breezeway', 'Sync Now (warehouse)', '', who, '')
+    return jsonify({'status': 'started', **_bw_sync_public(), 'running': True})
+
 def background_breezeway_loop():
     """Runs the full Breezeway sync on a fixed interval, forever, same
     pattern as the existing background_overdue_loop."""
     while True:
         try:
-            result = run_breezeway_sync()
-            print(f"[Breezeway Sync] {result['properties']} properties, {result['reservations']} reservations, "
-                  f"{result['assignments']} assignments, errors: {result['errors']}", flush=True)
+            result = run_breezeway_sync_exclusive('System')
+            if result is None:
+                print("[Breezeway Sync] Skipped — a manual sync was already running", flush=True)
+            else:
+                print(f"[Breezeway Sync] {result['properties']} properties, {result['reservations']} reservations, "
+                      f"{result['assignments']} assignments, errors: {result['errors']}", flush=True)
         except Exception as e:
             print(f"[Breezeway Sync] Unexpected failure: {e}", flush=True)
         time.sleep(BREEZEWAY_SYNC_INTERVAL_SECONDS)
@@ -4025,7 +4089,10 @@ def breezeway_sync_now():
     pin = request.args.get('pin') or (request.json or {}).get('pin', '')
     if not is_admin_pin(str(pin)):
         return jsonify({'error': 'Admin PIN required'}), 403
-    return jsonify(run_breezeway_sync())
+    result = run_breezeway_sync_exclusive('Admin')
+    if result is None:
+        return jsonify({'error': 'A Breezeway sync is already running — give it a minute and check again.'}), 409
+    return jsonify(result)
 
 @app.route('/api/breezeway/debug-raw', methods=['GET'])
 def breezeway_debug_raw():
@@ -4131,7 +4198,7 @@ def list_breezeway_assignments():
 def breezeway_subscribe_webhook():
     """One-time (well, idempotent — safe to re-run) call that tells Breezeway
     to start pushing task events to our webhook endpoint, instead of us only
-    finding out about changes on the next 4-hour poll."""
+    finding out about changes on the next hourly poll."""
     if not BREEZEWAY_WEBHOOK_SECRET:
         raise RuntimeError('BREEZEWAY_WEBHOOK_SECRET not set in Railway variables')
     token = get_breezeway_token()
@@ -4249,14 +4316,19 @@ def breezeway_webhook_receive(secret):
             if old_name != new_cleaner_name:
                 alerts.append(('cleaner', f"{property_name or address}: cleaner changed from {old_name} to {new_cleaner_name} (Breezeway)"))
 
+        # Keep the task's title (what the pack-list designation and the
+        # callback filter read): from the webhook if it sent one, otherwise
+        # carried over from the row being moved, otherwise left as it was.
+        wh_title = (task.get('name') or '').strip() or (prior['task_title'] if prior else None) or None
         cur2.execute("""
-            INSERT INTO pack_cleaner_assignments (address,assignment_date,cleaner_id,cleaner_name,raw_assignee,updated_at,breezeway_task_id)
-            VALUES (%s,%s,%s,%s,%s,%s,%s)
+            INSERT INTO pack_cleaner_assignments (address,assignment_date,cleaner_id,cleaner_name,raw_assignee,updated_at,breezeway_task_id,task_title)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (address,assignment_date) DO UPDATE SET
                 cleaner_id=EXCLUDED.cleaner_id, cleaner_name=EXCLUDED.cleaner_name,
-                raw_assignee=EXCLUDED.raw_assignee, updated_at=EXCLUDED.updated_at, breezeway_task_id=EXCLUDED.breezeway_task_id
+                raw_assignee=EXCLUDED.raw_assignee, updated_at=EXCLUDED.updated_at, breezeway_task_id=EXCLUDED.breezeway_task_id,
+                task_title=COALESCE(EXCLUDED.task_title, pack_cleaner_assignments.task_title)
         """, (address, date_str, new_cleaner['id'] if new_cleaner else None, new_cleaner['name'] if new_cleaner else None,
-              raw_assignee, now, task_id or None))
+              raw_assignee, now, task_id or None, wh_title))
 
         # If this property was already packed — whether it was left
         # 'unassigned' or packed under a since-changed cleaner — move the
@@ -4384,6 +4456,9 @@ def receive_order(oid):
     if order['status'] == 'Received': cur.close(); conn.close(); return jsonify({'error':'Already received'}),400
 
     has_discrepancy = False
+    module_table = get_supply_table(order['module'])
+    tx_note = f"Received order #{oid}" + (f" — {order['vendor']}" if order.get('vendor') else '')
+    updated_lines, unlinked_lines = [], []
     for upd in item_updates:
         item_id = upd.get('id')
         received_units = upd.get('received_units')
@@ -4391,6 +4466,24 @@ def receive_order(oid):
         cur.execute("SELECT * FROM supply_order_items WHERE id=%s AND order_id=%s", (item_id, oid))
         line = cur.fetchone()
         if not line: continue
+        # Inventory link chosen on the receive screen. Lines placed as
+        # "New / unmatched" (the default, and always the case for lines read
+        # off a receipt photo) used to receive with no stock change at all —
+        # and no sign of it. The receive screen now shows the link for every
+        # line and lets it be set or changed right there. 'matched_supply_id'
+        # absent = keep whatever the line already had; '' = not inventory.
+        if 'matched_supply_id' in upd:
+            link = upd.get('matched_supply_id')
+            try: link = int(link) if link not in (None, '', 0, '0') else None
+            except (TypeError, ValueError): link = None
+            if link is not None:
+                cur.execute(f"SELECT id FROM {module_table} WHERE id=%s", (link,))
+                if not cur.fetchone(): link = None
+            if link != line['matched_supply_id']:
+                cur.execute("UPDATE supply_order_items SET matched_supply_id=%s, matched_supply_table=%s WHERE id=%s",
+                            (link, module_table if link else None, item_id))
+                line['matched_supply_id'] = link
+                line['matched_supply_table'] = module_table if link else None
         received_units = int(received_units)
         line_discrepancy = 1 if received_units != line['expected_units'] else 0
         if line_discrepancy: has_discrepancy = True
@@ -4402,11 +4495,28 @@ def receive_order(oid):
         # Auto-update inventory if this line is matched to a real item
         if line['matched_supply_id'] and line['matched_supply_table'] and received_units > 0:
             table = line['matched_supply_table']
-            cur.execute(f"SELECT quantity FROM {table} WHERE id=%s", (line['matched_supply_id'],))
+            line_tx_table = 'hk_supply_transactions' if table == 'hk_supply_items' else 'supply_transactions'
+            cur.execute(f"SELECT * FROM {table} WHERE id=%s", (line['matched_supply_id'],))
             row = cur.fetchone()
             if row:
                 new_qty = row['quantity'] + received_units
                 cur.execute(f"UPDATE {table} SET quantity=%s WHERE id=%s", (new_qty, line['matched_supply_id']))
+                # Show up in the item's history like any other restock —
+                # receiving never logged anything here before, so stock could
+                # change with no trace of why.
+                cur.execute(f"""INSERT INTO {line_tx_table} (supply_id,action,quantity,quantity_after,performed_by,timestamp,notes)
+                                VALUES (%s,'restock',%s,%s,%s,%s,%s)""",
+                            (row['id'], received_units, new_qty, received_by, now_central(), tx_note))
+                # Back above its threshold: re-arm the low-stock email so it
+                # can fire again next time it runs low (same rule as a manual
+                # restock, done inline to keep this all one transaction).
+                if row.get('low_stock_alerted') and new_qty > row['low_stock_threshold']:
+                    cur.execute(f"UPDATE {table} SET low_stock_alerted=0 WHERE id=%s", (row['id'],))
+                updated_lines.append(line['item_name'])
+            else:
+                unlinked_lines.append(line['item_name'])
+        elif received_units > 0:
+            unlinked_lines.append(line['item_name'])
 
     ts = now_central()
     cur.execute(
@@ -4414,8 +4524,12 @@ def receive_order(oid):
         (ts, received_by, 1 if has_discrepancy else 0, receive_notes or None, oid)
     )
     conn.commit(); cur.close(); conn.close()
-    log_audit('OrdersCentral', 'Received order', order.get('vendor') or order.get('module') or str(oid), received_by, 'Discrepancy noted' if has_discrepancy else '')
-    return jsonify({'success':True, 'has_discrepancy':has_discrepancy})
+    audit_detail = 'Discrepancy noted' if has_discrepancy else ''
+    if unlinked_lines:
+        audit_detail = (audit_detail + ' — ' if audit_detail else '') + 'not added to inventory: ' + ', '.join(unlinked_lines)
+    log_audit('OrdersCentral', 'Received order', order.get('vendor') or order.get('module') or str(oid), received_by, audit_detail)
+    return jsonify({'success':True, 'has_discrepancy':has_discrepancy,
+                    'updated_count': len(updated_lines), 'unlinked': unlinked_lines})
 
 @app.route('/api/orders/<int:oid>/resolve-discrepancy', methods=['POST'])
 def resolve_discrepancy(oid):
@@ -6473,7 +6587,31 @@ TASK_ONLY_PROPERTIES = {'262 wrm cir': 'steve "bay house"'}  # Bay House — use
 # packing" is still the default.
 NON_PACK_TASK_TITLES = {'cleaner callback'}
 
-def compute_pack_schedule(window_start, window_end):
+# Two cleans at the same property a day or two apart with no guest in the
+# house between them (e.g. turnover clean on checkout day, deep clean the
+# next day) are one visit's worth of linen, not two. Before this, the first
+# clean matched the checkout and the second fell through to the orphan-clean
+# fallback and got packed as its own separate bag set. See the follow-up
+# filter in compute_pack_schedule. Gap is counted in calendar days from the
+# clean right before it; same-day duplicates (gap 0) were already handled.
+FOLLOW_UP_CLEAN_MAX_GAP_DAYS = 2
+
+def clean_type_label(task_title):
+    """Short designation for the pack list, read from the Breezeway task's
+    own title. Keyword-based rather than exact titles since naming isn't
+    consistent across properties. None = a regular clean (no badge)."""
+    t = re.sub(r'[\s\-_]+', ' ', (task_title or '').lower())
+    if 'cancel' in t:
+        return 'Cancellation'
+    if 'callback' in t or 'call back' in t:
+        return 'Callback'
+    if 'deep' in t:
+        return 'Deep Clean'
+    if 'partial' in t:
+        return 'Partial'
+    return None
+
+def compute_pack_schedule(window_start, window_end, notices=None):
     """Single source of truth for pack scheduling: pack_date = scheduled
     clean date minus 1 day, NOT checkout date directly. For each address,
     finds every (checkout, next_arrival) pair and looks for a clean
@@ -6484,7 +6622,12 @@ def compute_pack_schedule(window_start, window_end):
       issues: [{address, checkout_date, next_arrival_date, days_until_arrival}]
               for turnovers with an arrival within 2 days and no clean found.
               Checkouts with no next arrival yet are never flagged — no
-              urgency without a deadline."""
+              urgency without a deadline.
+    notices: optional list. If passed, "no bag needed" items are appended
+      to it — callbacks, and Breezeway cleans still sitting on a cancelled
+      reservation — as {pack_date, address, clean_date, kind}, so the pack
+      list can show them as info only. Callers that don't pass it are
+      unaffected."""
     conn = get_db()
     cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
@@ -6503,6 +6646,7 @@ def compute_pack_schedule(window_start, window_end):
 
     cur.execute("SELECT address, assignment_date, cleaner_name, cleaner_id, task_title FROM pack_cleaner_assignments")
     cleans_by_address = {}
+    callback_rows = []
     for r in cur.fetchall():
         # Filtered here, at the source, rather than only in the orphan-clean
         # fallback below: a "Cleaner Callback" (or anything else in
@@ -6518,6 +6662,7 @@ def compute_pack_schedule(window_start, window_end):
         # matching, orphan fallback, Bay House task-only block) excludes
         # callbacks the same way, with nothing left to fall out of sync.
         if (r['task_title'] or '').strip().lower() in NON_PACK_TASK_TITLES:
+            callback_rows.append(r)
             continue
         cleans_by_address.setdefault(r['address'].lower().strip(), []).append(r)
 
@@ -6544,6 +6689,82 @@ def compute_pack_schedule(window_start, window_end):
     # taken care of and re-surfaces it as if it were new.
     cur.execute("SELECT LOWER(TRIM(address)) AS address, pack_date FROM pack_emergency_adds")
     emergency_pairs = {(r['address'], r['pack_date']) for r in cur.fetchall()}
+
+    # Follow-up cleans: drop any clean that comes 1-FOLLOW_UP_CLEAN_MAX_GAP_DAYS
+    # days after another clean at the same address, as long as no guest stay
+    # sits between the two. The bag packed for the first clean covers both —
+    # e.g. someone checks out today, the turnover clean is today, and a deep
+    # clean is scheduled for tomorrow: one set of linen, one pack. Filtered
+    # here at the source (same as callbacks above) so every path that reads
+    # cleans_by_address — checkout matching, mismatch checks, the orphan
+    # fallback — sees it the same way. Self-healing: if the earlier clean is
+    # removed or moved in Breezeway, the later one is no longer a follow-up
+    # and packs normally on the next sync. Bay House (TASK_ONLY_PROPERTIES)
+    # is left alone since it has no reservations to tell occupancy from.
+    follow_up_candidates = []  # (addr_key, prior_row, prior_date, this_date, row)
+    # Only look at cleans near the requested window. pack_cleaner_assignments
+    # keeps every past clean forever, and this runs on every pack-list load —
+    # without a bound, the reservation lookup below would span all history.
+    # 30 days either side comfortably covers everything the matching below
+    # can reach (the furthest it looks is the 7-day mismatch check).
+    _ws = datetime.strptime(window_start, '%Y-%m-%d').date() if isinstance(window_start, str) else window_start
+    _we = datetime.strptime(window_end, '%Y-%m-%d').date() if isinstance(window_end, str) else window_end
+    fu_lo, fu_hi = (_ws - timedelta(days=30)).isoformat(), (_we + timedelta(days=30)).isoformat()
+    for addr_key, rows in cleans_by_address.items():
+        if addr_key in TASK_ONLY_PROPERTIES:
+            continue
+        prev_d = prev_row = None
+        for c in sorted(rows, key=lambda c: c['assignment_date']):
+            if not (fu_lo <= c['assignment_date'] <= fu_hi):
+                continue
+            c_d = datetime.strptime(c['assignment_date'], '%Y-%m-%d').date()
+            if prev_d is not None and 1 <= (c_d - prev_d).days <= FOLLOW_UP_CLEAN_MAX_GAP_DAYS:
+                follow_up_candidates.append((addr_key, prev_row, prev_d, c_d, c))
+            prev_d, prev_row = c_d, c
+    if follow_up_candidates:
+        min_d = min(p[2] for p in follow_up_candidates)
+        max_d = max(p[3] for p in follow_up_candidates)
+        cur.execute("""
+            SELECT unit_address,
+                   TO_DATE(arrive,'MM/DD/YYYY') AS arrive_d,
+                   TO_DATE(depart,'MM/DD/YYYY') AS depart_d
+            FROM forecast_reservations
+            WHERE TO_DATE(arrive,'MM/DD/YYYY') < %s
+              AND TO_DATE(depart,'MM/DD/YYYY') > %s
+        """, (max_d, min_d))
+        stays_by_addr = {}
+        for r in cur.fetchall():
+            a = r['unit_address'].lower().strip()
+            if (a, r['depart_d'].isoformat()) in cancelled_pairs:
+                continue
+            stays_by_addr.setdefault(a, []).append((r['arrive_d'], r['depart_d']))
+        stay_keys = list(stays_by_addr.keys())
+        follow_up_ids = set()
+        root_of = {}  # id(follow-up row) -> the clean whose bag covers it
+        for addr_key, prior_row, prior_d, this_d, row in follow_up_candidates:
+            stays = stays_by_addr.get(addr_key)
+            if stays is None and stay_keys:
+                variant = fuzzy_match_address(addr_key, stay_keys)
+                stays = stays_by_addr.get(variant, []) if variant else []
+            # A guest is in the house between the two cleans if their stay
+            # starts before the later clean and ends after the earlier one.
+            # Checkout on the earlier clean's day or check-in on the later
+            # clean's day doesn't count — that's the same vacant window.
+            occupied = any(arr < this_d and dep > prior_d for arr, dep in (stays or []))
+            if not occupied:
+                follow_up_ids.add(id(row))
+                # Hang it on the clean that actually gets packed, so the pack
+                # list can say e.g. "+ Deep Clean Tue — same linen".
+                root = root_of.get(id(prior_row), prior_row)
+                root_of[id(row)] = root
+                root.setdefault('_follow_ups', []).append({
+                    'date': row['assignment_date'],
+                    'clean_type': clean_type_label(row.get('task_title')),
+                    'task_title': row.get('task_title'),
+                })
+        if follow_up_ids:
+            for addr_key in list(cleans_by_address.keys()):
+                cleans_by_address[addr_key] = [c for c in cleans_by_address[addr_key] if id(c) not in follow_up_ids]
     cur.close(); conn.close()
 
     today_dt = datetime.strptime(today_central(), '%Y-%m-%d').date()
@@ -6605,6 +6826,9 @@ def compute_pack_schedule(window_start, window_end):
                     'cleaner_id': match['cleaner_id'],
                     'cleaner_name': match['cleaner_name'] if match['cleaner_id'] else None,
                     'assigned': bool(match['cleaner_id']),
+                    'task_title': match.get('task_title'),
+                    'clean_type': clean_type_label(match.get('task_title')),
+                    'follow_ups': match.get('_follow_ups', []),
                 })
                 # A clean can only ever belong to one checkout. Remove it from
                 # the pool so a LATER checkout for this same address can't
@@ -6699,6 +6923,14 @@ def compute_pack_schedule(window_start, window_end):
             if match:
                 cleans.remove(match)
                 matched_keys.add((source_key, match['assignment_date']))
+                if notices is not None:
+                    m_date = datetime.strptime(match['assignment_date'], '%Y-%m-%d').date()
+                    m_pack = (m_date - timedelta(days=1)).isoformat()
+                    if window_start_dt.isoformat() <= m_pack <= window_end_dt.isoformat():
+                        notices.append({'pack_date': m_pack, 'address': address,
+                                        'clean_date': match['assignment_date'],
+                                        'checkout_date': cancelled_checkout.isoformat(),
+                                        'kind': 'Cancellation'})
 
     # General orphan-clean fallback: any Breezeway cleaning task that never
     # matched a checkout — mid-stay cleans on a long reservation, construction
@@ -6759,6 +6991,9 @@ def compute_pack_schedule(window_start, window_end):
                 'cleaner_id': c['cleaner_id'],
                 'cleaner_name': c['cleaner_name'] if c['cleaner_id'] else None,
                 'assigned': bool(c['cleaner_id']),
+                'task_title': c.get('task_title'),
+                'clean_type': clean_type_label(c.get('task_title')),
+                'follow_ups': c.get('_follow_ups', []),
             })
 
     # Task-only fallback: Bay House (262 WRM Cir) is used by SBR Team &
@@ -6783,7 +7018,19 @@ def compute_pack_schedule(window_start, window_end):
                 'cleaner_id': c['cleaner_id'],
                 'cleaner_name': c['cleaner_name'] if c['cleaner_id'] else None,
                 'assigned': bool(c['cleaner_id']),
+                'task_title': c.get('task_title'),
+                'clean_type': clean_type_label(c.get('task_title')),
+                'follow_ups': c.get('_follow_ups', []),
             })
+
+    if notices is not None:
+        for r in callback_rows:
+            r_date = datetime.strptime(r['assignment_date'], '%Y-%m-%d').date()
+            r_pack = (r_date - timedelta(days=1)).isoformat()
+            if window_start_dt.isoformat() <= r_pack <= window_end_dt.isoformat():
+                notices.append({'pack_date': r_pack, 'address': r['address'].lower().strip(),
+                                'clean_date': r['assignment_date'], 'checkout_date': None,
+                                'kind': 'Callback'})
 
     return schedule, issues
 
@@ -7025,6 +7272,9 @@ def get_pack_list():
             'assigned_cleaner_name': entry.get('cleaner_name') if entry else None,
             'assigned_cleaner_id': entry.get('cleaner_id') if entry else None,
             'assigned': entry.get('assigned', False) if entry else False,
+            'clean_type': entry.get('clean_type') if entry else None,
+            'task_title': entry.get('task_title') if entry else None,
+            'follow_ups': entry.get('follow_ups', []) if entry else [],
         }
 
     seen = set()
@@ -7074,6 +7324,9 @@ def get_pack_list():
                 'assigned_cleaner_id': entry.get('cleaner_id'),
                 'assigned': entry.get('assigned', False),
                 'pack_date': pack_date,
+                'clean_type': entry.get('clean_type'),
+                'task_title': entry.get('task_title'),
+                'follow_ups': entry.get('follow_ups', []),
                 'days_overdue': (today_dt - datetime.strptime(pack_date, '%Y-%m-%d').date()).days,
             }
 
@@ -7796,7 +8049,8 @@ def get_pack_list_week():
     window_end_dt = today_dt + timedelta(days=6)
     lookback_dt = max(today_dt - timedelta(days=30), datetime(2026, 7, 20).date())
 
-    schedule, _ = compute_pack_schedule(lookback_dt.isoformat(), window_end_dt.isoformat())
+    no_bag_notices = []
+    schedule, _ = compute_pack_schedule(lookback_dt.isoformat(), window_end_dt.isoformat(), notices=no_bag_notices)
 
     conn = get_db(); cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     cur.execute("SELECT * FROM pack_list_formula")
@@ -7854,6 +8108,9 @@ def get_pack_list_week():
             'assigned': entry.get('assigned', False),
             'pack_date': pack_date,
             'checkout_date': entry.get('checkout_date'),
+            'clean_type': entry.get('clean_type'),
+            'task_title': entry.get('task_title'),
+            'follow_ups': entry.get('follow_ups', []),
         }
 
     missed = []
@@ -7867,7 +8124,22 @@ def get_pack_list_week():
     for i in range(7):
         d = (today_dt + timedelta(days=i)).isoformat()
         props = [build_property(e, d) for e in schedule.get(d, [])]
-        days.append({'date': d, 'label': pack_day_label(d, today_str), 'properties': props})
+        # Info-only rows: Breezeway cleans for this day that need NO bag
+        # (callbacks, cleans still attached to a cancelled reservation).
+        # Shown so packers see why a clean in Breezeway isn't on the list.
+        no_bag = []
+        for n in no_bag_notices:
+            if n['pack_date'] != d:
+                continue
+            f = formulas.get(n['address'])
+            if not f:
+                fz = fuzzy_match_address(n['address'], formulas.keys())
+                f = formulas.get(fz) if fz else None
+            no_bag.append({'address': n['address'],
+                           'property_name': f['property_name'] if f else n['address'],
+                           'kind': n['kind'], 'clean_date': n['clean_date'],
+                           'checkout_date': n.get('checkout_date')})
+        days.append({'date': d, 'label': pack_day_label(d, today_str), 'properties': props, 'no_bag': no_bag})
 
     return jsonify({'today': today_str, 'missed': missed, 'days': days})
 
@@ -8317,19 +8589,19 @@ def get_bags_for_todays_clean(cur):
     cur.execute("SELECT address, checkout_date FROM pack_cancelled_reservations")
     cancelled_pairs = {(r['address'], r['checkout_date']) for r in cur.fetchall()}
 
-    cur.execute("""SELECT address, staged_bag_ids, completed_bag_ids FROM pack_list_status
+    cur.execute("""SELECT address, pack_date, staged_bag_ids, completed_bag_ids FROM pack_list_status
                    WHERE pack_date=%s AND staged_bag_ids IS NOT NULL AND staged_bag_ids != ''""", (yesterday_str,))
     rows = [r for r in cur.fetchall() if (r['address'], today_str) not in cancelled_pairs]
 
     cur.execute("SELECT LOWER(TRIM(address)) AS address FROM pack_emergency_adds WHERE pack_date=%s", (today_str,))
     emergency_addresses = [r['address'] for r in cur.fetchall()]
     if emergency_addresses:
-        cur.execute("""SELECT address, staged_bag_ids, completed_bag_ids FROM pack_list_status
+        cur.execute("""SELECT address, pack_date, staged_bag_ids, completed_bag_ids FROM pack_list_status
                        WHERE pack_date=%s AND address = ANY(%s) AND staged_bag_ids IS NOT NULL AND staged_bag_ids != ''""",
                     (today_str, emergency_addresses))
         rows += [r for r in cur.fetchall() if (r['address'], today_str) not in cancelled_pairs]
 
-    all_bags = []  # [{address, bag_id, status, cleaner_name}]
+    all_bags = []  # [{address, pack_date, bag_id, status, cleaner_name}]
     for r in rows:
         completed_ids = set(b.strip() for b in (r['completed_bag_ids'] or '').split(',') if b.strip())
         bag_ids = [b.strip() for b in r['staged_bag_ids'].split(',') if b.strip() and b.strip() not in completed_ids]
@@ -8337,7 +8609,7 @@ def get_bags_for_todays_clean(cur):
         cur.execute("""SELECT b.id, b.status, c.name AS cleaner_name FROM bags b
                        LEFT JOIN cleaners c ON c.id=b.cleaner_id WHERE b.id = ANY(%s)""", (bag_ids,))
         for b in cur.fetchall():
-            all_bags.append({'address': r['address'], 'bag_id': b['id'], 'status': b['status'], 'cleaner_name': b['cleaner_name'] or 'Unknown cleaner'})
+            all_bags.append({'address': r['address'], 'pack_date': r['pack_date'], 'bag_id': b['id'], 'status': b['status'], 'cleaner_name': b['cleaner_name'] or 'Unassigned'})
     return all_bags
 
 def get_bags_still_staged_for_todays_clean(cur):
@@ -8349,6 +8621,78 @@ def get_bags_still_staged_for_todays_clean(cur):
     inflated counts).
     """
     return [b for b in get_bags_for_todays_clean(cur) if b['status'] == 'staged']
+
+@app.route('/api/pack-list/history', methods=['GET'])
+def get_pack_history():
+    """Pack History — everything packed in the last N days (default 10,
+    max 31), newest first, grouped on the page by the day it was actually
+    packed. Read-only. A pack that was undone is gone from pack_list_status
+    and so doesn't appear (it never left the warehouse).
+
+    Bag status is shown per bag: 'returned' once the bag has come back from
+    this clean (completed_bag_ids), otherwise the bag's live status. A bag
+    reused for a later pack is treated as returned on the earlier one, since
+    its live status belongs to the newer pack."""
+    try:
+        days = max(1, min(31, int(request.args.get('days', 10))))
+    except (TypeError, ValueError):
+        days = 10
+    today_dt = datetime.strptime(today_central(), '%Y-%m-%d').date()
+    start = (today_dt - timedelta(days=days - 1)).isoformat()
+
+    conn = get_db(); cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cur.execute("""SELECT * FROM pack_list_status WHERE packed_at >= %s
+                   ORDER BY packed_at DESC, id DESC""", (start,))
+    rows = cur.fetchall()
+    cur.execute("SELECT LOWER(TRIM(address)) AS address, pack_date FROM pack_emergency_adds WHERE pack_date >= %s",
+                ((today_dt - timedelta(days=days + 1)).isoformat(),))
+    emergency_pairs = {(r['address'], r['pack_date']) for r in cur.fetchall()}
+    cur.execute("SELECT address, property_name FROM pack_list_formula")
+    names = {r['address']: r['property_name'] for r in cur.fetchall()}
+    all_bag_ids = sorted({b.strip() for r in rows for b in (r['staged_bag_ids'] or '').split(',') if b.strip()})
+    live = {}
+    if all_bag_ids:
+        cur.execute("SELECT id, status FROM bags WHERE id = ANY(%s)", (all_bag_ids,))
+        live = {b['id']: b['status'] for b in cur.fetchall()}
+    cur.close(); conn.close()
+
+    seen_bags = set()  # rows are newest-first, so the first time a bag shows up is its current pack
+    out = []
+    for r in rows:
+        addr = r['address']
+        name = names.get(addr)
+        if not name:
+            fz = fuzzy_match_address(addr, names.keys())
+            name = names.get(fz) if fz else addr
+        is_emergency = (addr, r['pack_date']) in emergency_pairs
+        try:
+            pd = datetime.strptime(r['pack_date'], '%Y-%m-%d').date()
+            clean_date = (pd if is_emergency else pd + timedelta(days=1)).isoformat()
+        except (TypeError, ValueError):
+            clean_date = None
+        completed = {b.strip() for b in (r['completed_bag_ids'] or '').split(',') if b.strip()}
+        bags = []
+        for bid in [b.strip() for b in (r['staged_bag_ids'] or '').split(',') if b.strip()]:
+            if bid in completed or bid in seen_bags:
+                status = 'returned'
+            else:
+                st = live.get(bid)
+                status = 'waiting' if st == 'staged' else 'out' if st == 'out' else 'returned'
+            seen_bags.add(bid)
+            bags.append({'bag_id': bid, 'status': status})
+        out.append({
+            'address': addr,
+            'property_name': name,
+            'packed_day': (r['packed_at'] or '')[:10],
+            'packed_time': (r['packed_at'] or '')[11:16],
+            'packed_by': r['packed_by'],
+            'cleaner_name': r['cleaner_name'] or 'Unassigned',
+            'pack_date': r['pack_date'],
+            'clean_date': clean_date,
+            'is_emergency': is_emergency,
+            'bags': bags,
+        })
+    return jsonify({'days': days, 'start': start, 'packs': out})
 
 @app.route('/api/pickup-today', methods=['GET'])
 def get_pickup_today():
@@ -8374,6 +8718,9 @@ def get_pickup_today():
         cleaner_names = sorted(set(b['cleaner_name'] for b in bags))
         properties.append({
             'address': address,
+            # The pack record this belongs to — what Swap/Assign Cleaner needs
+            # to find it. Usually yesterday (packed the day before the clean).
+            'pack_date': bags[0].get('pack_date'),
             'property_name': names_by_address.get(address) or address,
             'cleaner_names': cleaner_names,
             'total_bags': len(bags),
