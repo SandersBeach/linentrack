@@ -3596,33 +3596,79 @@ function printSupplyQR() {
 let _countSessions = { inventory_count: null, amenities_inventory: null, weekly_inventory: null, store: null };
 let _countScanBuffer = '';
 
+// ── Loaner & Supply Counts: save as you go ──
+// Every entry is written to this device immediately, under the signed-in
+// person's ID, so a refresh, closed tab, sign-out or dead battery doesn't lose
+// the count. Removed only when the count is submitted or cancelled.
+const _COUNT_DRAFT_PREFIX = 'sbr_count_draft_';
+function saveCountDraft() {
+  if (_countReturnTarget !== 'inventory_count') return;
+  const s = _countSessions.inventory_count;
+  if (!s || !s.ownerId) return;
+  try {
+    localStorage.setItem(_COUNT_DRAFT_PREFIX + s.ownerId, JSON.stringify(s));
+    s.saveFailed = false;
+  } catch (e) { s.saveFailed = true; }
+  updateCountSaveStatus();
+}
+function loadCountDraft() {
+  if (!_currentStaffId) return null;
+  try {
+    const d = JSON.parse(localStorage.getItem(_COUNT_DRAFT_PREFIX + _currentStaffId) || 'null');
+    return d && Array.isArray(d.items) && Array.isArray(d.areas) && d.counts ? d : null;
+  } catch (e) { return null; }
+}
+function clearCountDraft(s) {
+  if (!s || !s.ownerId) return;
+  try { localStorage.removeItem(_COUNT_DRAFT_PREFIX + s.ownerId); } catch (e) {}
+}
+function updateCountSaveStatus() {
+  const el = document.getElementById('count-save-status');
+  const s = _countSessions.inventory_count;
+  if (!el || !s) return;
+  el.textContent = s.saveFailed
+    ? 'Not saving on this device — keep this page open until you submit.'
+    : `${Object.keys(s.counts).length} of ${s.items.length} counted · Saved on this device`;
+  el.style.color = s.saveFailed ? 'var(--coral-dark)' : 'var(--green-dark)';
+}
+
 async function renderInventoryCount(gen) {
   const pastRes = await fetch('/api/inventory-counts');
   const pastCounts = await pastRes.json();
   if (_stale(gen)) return;
-  if (_countSessions.inventory_count) { renderCountInProgress(); return; }
+  // Shared device: don't open someone else's count once it's safely saved.
+  const openCount = _countSessions.inventory_count;
+  if (openCount && openCount.ownerId !== _currentStaffId && !openCount.saveFailed) _countSessions.inventory_count = null;
+  if (!_countSessions.inventory_count) _countSessions.inventory_count = loadCountDraft();
+  if (_countSessions.inventory_count) { _countReturnTarget = 'inventory_count'; renderCountInProgress(); return; }
   let pastHtml = '';
   if (pastCounts.length) {
     pastHtml = `<div class="card"><div class="card-title">Past counts</div>` +
       pastCounts.slice(0,10).map(c=>{
         const variances = c.variances || 0;
-        return `<div class="row"><div class="row-main"><div class="row-title">${c.started_at} — ${c.areas}</div><div class="row-sub">${c.item_count} items · ${variances===0?'<span style="color: var(--green-dark)">No variances</span>':`<span style="color:var(--coral-dark)">${variances} variance${variances!==1?'s':''}</span>`}${c.performed_by?' · by <strong>'+c.performed_by+'</strong>':''}</div></div><button class="btn btn-ghost btn-sm" onclick="viewPastCount(${c.id})">View</button></div>`;
+        return `<div class="row"><div class="row-main"><div class="row-title">${c.started_at} — ${_countEsc(c.areas)}</div><div class="row-sub">${c.item_count} items · ${String(c.areas).startsWith(_VAN_AREA)?'Van count':variances===0?'<span style="color: var(--green-dark)">No variances</span>':`<span style="color:var(--coral-dark)">${variances} variance${variances!==1?'s':''}</span>`}${c.performed_by?' · by <strong>'+c.performed_by+'</strong>':''}</div></div><button class="btn btn-ghost btn-sm" onclick="viewPastCount(${c.id})">View</button></div>`;
       }).join('') + '</div>';
   }
   document.getElementById('main-content').innerHTML = `
     <div style="font-size:15px;font-weight:600;margin-bottom:1rem"><i class="ic" data-lucide="clipboard-list"></i> Loaner &amp; Supply Counts</div>
+    ${canSeeYearEnd() ? '<div class="card"><div class="card-title">Year-end totals</div><p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Warehouse and van counts side by side, with a combined total.</p><button class="btn btn-ghost btn-full" onclick="renderYearEnd()">View year-end totals</button></div>' : ''}
     <div class="card">
-      <div class="card-title">Start new count</div>
+      <div class="card-title">Van count</div>
+      <p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Count the supplies in your own van. This is added to the warehouse count and never replaces it.</p>
+      <button class="btn btn-primary btn-full" onclick="startVanCount()">Count my van</button>
+    </div>
+    <div class="card">
+      <div class="card-title">${canCountWarehouse() ? 'Warehouse count' : 'Loaner count'}</div>
       <p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Select which areas to count, then scan each item and enter the quantity you physically find.</p>
       <label style="margin-bottom:8px">Areas to count</label>
       <div id="count-area-loaners" class="count-area-card selected" onclick="toggleCountArea('loaners')">
         <input type="checkbox" checked id="chk-loaners">
         <div><div style="font-size:14px;font-weight:600"><i class="ic" data-lucide="package"></i> Loaner items</div><div style="font-size:12px;color:var(--gray-400)">Scan each item to confirm it's physically present</div></div>
       </div>
-      <div id="count-area-supplies" class="count-area-card selected" onclick="toggleCountArea('supplies')">
+      ${canCountWarehouse() ? `<div id="count-area-supplies" class="count-area-card selected" onclick="toggleCountArea('supplies')">
         <input type="checkbox" checked id="chk-supplies">
-        <div><div style="font-size:14px;font-weight:600"><i class="ic" data-lucide="wrench"></i> Supplies</div><div style="font-size:12px;color:var(--gray-400)">Scan item QR, enter quantity on shelf</div></div>
-      </div>
+        <div><div style="font-size:14px;font-weight:600"><i class="ic" data-lucide="wrench"></i> Supplies in the warehouse</div><div style="font-size:12px;color:var(--gray-400)">Scan item QR, enter quantity on shelf</div></div>
+      </div>` : ''}
       <div style="margin-top:1rem"><button class="btn btn-primary btn-full" onclick="startCount()">Begin count</button></div>
     </div>
     ${pastHtml}`;
@@ -3636,6 +3682,142 @@ function toggleCountArea(area) {
 }
 
 let _countReturnTarget = 'inventory_count';
+
+// ── Van counts & year-end totals ──
+// A van count is saved as its own record (areas = "van: <name>") and never
+// writes to supply on-hand quantities, which stay warehouse-only. The year-end
+// view adds the two together.
+const _VAN_AREA = 'van: ';
+function _countEsc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// Maintenance staff count vans; only office roles may replace warehouse numbers.
+function canCountWarehouse() {
+  return !userRoles.includes('maintenance') || ['admin', 'coordinator', 'supply_counts'].some(x => userRoles.includes(x));
+}
+function canSeeYearEnd() { return ['admin', 'coordinator', 'supply_counts'].some(x => userRoles.includes(x)); }
+
+async function startVanCount() {
+  if (!_currentStaffName) { notify('Please sign in again before you start a van count.', 'error'); return; }
+  const supplies = await fetch('/api/supplies').then(r => r.json());
+  if (!Array.isArray(supplies) || !supplies.length) { notify('Could not load the supply list. Please try again.'); return; }
+  _countReturnTarget = 'inventory_count';
+  _countSessions.inventory_count = {
+    ownerId: _currentStaffId, van: _currentStaffName, areas: [_VAN_AREA + _currentStaffName],
+    items: supplies.map(s => ({ id: 'S-' + s.id, label: s.name, tag: 'supply-' + s.id, type: 'supply', unit: s.unit, category: s.category, supplyId: s.id })),
+    startedAt: new Date().toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }), counts: {}
+  };
+  renderCountInProgress();
+}
+
+let _vanSubmitting = false;
+async function finalizeVanCount(s) {
+  if (_vanSubmitting) return;
+  const n = Object.keys(s.counts).length;
+  if (!n) { notify('Enter at least one item before you submit.'); return; }
+  _vanSubmitting = true;
+  try {
+    const payload = { areas: s.areas[0], started_at: s.startedAt, item_count: n, variances: 0,
+      details: JSON.stringify({ location: 'van', counts: s.counts, items: s.items.filter(i => s.counts.hasOwnProperty(i.id)), variances: [] }),
+      performed_by: s.van, notes: (s.notes || '').trim() };
+    const res = await fetch('/api/inventory-counts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    if (!res.ok) throw new Error(`Van count not saved (HTTP ${res.status})`);
+    clearCountDraft(s);
+    _countSessions.inventory_count = null;
+    document.getElementById('main-content').innerHTML = `
+      <div class="card" style="text-align:center;padding:2.5rem">
+        <div style="font-size:17px;font-weight:600;color:var(--teal)">Van count submitted!</div>
+        <div style="font-size:13px;color:var(--gray-700);margin-top:6px">${n} item${n !== 1 ? 's' : ''} saved for your van. Warehouse numbers were not changed.</div>
+        <button class="btn btn-primary" style="margin-top:1.25rem" onclick="renderInventoryCount()">Done</button>
+      </div>`;
+  } catch (e) { notify('Error saving van count — your numbers are still here. Please try again.'); console.error(e); }
+  finally { _vanSubmitting = false; }
+}
+
+function renderVanCountDetail(c, details) {
+  const rows = (details.items || []).map(i => `<div class="count-row"><div class="count-row-left"><div style="font-size:13px;font-weight:500">${_countEsc(i.label)}</div></div><div class="count-row-right"><strong style="font-size:13px">${details.counts[i.id]} ${_countEsc(i.unit)}</strong></div></div>`).join('');
+  document.getElementById('main-content').innerHTML = `
+    <div style="font-size:15px;font-weight:600;margin-bottom:1rem">Van count — ${_countEsc(c.areas.slice(_VAN_AREA.length))} · ${_countEsc(c.started_at)}</div>
+    ${c.notes ? `<div class="card"><div class="card-title">Note left for Kristin</div><div style="font-size:13px;white-space:pre-wrap">${_countEsc(c.notes)}</div></div>` : ''}
+    <div class="card">${rows}</div><button class="btn btn-ghost" onclick="renderInventoryCount()">← Back to counts</button>`;
+}
+
+let _yearEnd = null;
+function _localDay(offset) {
+  const d = new Date(); d.setDate(d.getDate() + offset);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+// Within the dates chosen, the newest entry for each item wins, separately for
+// the warehouse and each van. So a recount corrects a number instead of adding
+// to it twice, and an item left blank keeps its earlier count.
+async function renderYearEnd(from, to) {
+  from = from || _localDay(-14); to = to || _localDay(0);
+  const main = document.getElementById('main-content');
+  const gen = _tabGeneration;
+  main.innerHTML = '<div class="card">Loading counts…</div>';
+  try {
+    const get = async u => { const x = await fetch(u); if (!x.ok) throw new Error(`${u}: HTTP ${x.status}`); return x.json(); };
+    const [all, supplies] = await Promise.all([get('/api/inventory-counts'), get('/api/supplies')]);
+    const day = c => String(c.created_at || '').slice(0, 10);
+    const picked = all.filter(c => day(c) >= from && day(c) <= to &&
+      (String(c.areas).startsWith(_VAN_AREA) || String(c.areas).split(', ').includes('supplies'))).sort((a, b) => a.id - b.id);
+    const full = await Promise.all(picked.map(c => get(`/api/inventory-counts/${c.id}`)));
+    const rows = new Map();
+    const row = (id, label, unit, category) => { if (!rows.has(id)) rows.set(id, { label, unit: unit || '', category: category || '', wh: null, vans: {} }); return rows.get(id); };
+    supplies.forEach(s => row('S-' + s.id, s.name, s.unit, s.category));
+    const vans = [];
+    full.forEach(c => {
+      const d = JSON.parse(c.details || '{}');
+      const van = String(c.areas).startsWith(_VAN_AREA) ? c.areas.slice(_VAN_AREA.length) : null;
+      if (van && !vans.includes(van)) vans.push(van);
+      (d.items || []).forEach(i => {
+        if (i.type !== 'supply' || !(d.counts || {}).hasOwnProperty(i.id)) return;
+        const x = row(i.id, i.label, i.unit, i.category);
+        if (van) x.vans[van] = d.counts[i.id]; else x.wh = d.counts[i.id];
+      });
+    });
+    if (_stale(gen)) return;
+    vans.sort();
+    const list = [...rows.values()].sort((a, b) => a.category.localeCompare(b.category) || a.label.localeCompare(b.label));
+    list.forEach(x => { x.van = Object.values(x.vans).reduce((n, q) => n + q, 0); x.total = (x.wh || 0) + x.van; });
+    _yearEnd = { list, vans, from, to };
+    const missing = list.filter(x => x.wh === null).length;
+    const cut = all.length >= 50 && day(all[all.length - 1]) >= from;
+    const td = 'padding:7px 8px;border-bottom:0.5px solid var(--gray-200)';
+    main.innerHTML = `
+      <div style="font-size:15px;font-weight:600;margin-bottom:1rem">Year-End Supply Totals</div>
+      <div class="card">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+          <div><label>Counts from</label><input type="date" id="ye-from" value="${from}" style="margin:0"></div>
+          <div><label>Through</label><input type="date" id="ye-to" value="${to}" style="margin:0"></div>
+          <button class="btn btn-ghost" onclick="renderYearEnd(document.getElementById('ye-from').value,document.getElementById('ye-to').value)">Update</button>
+          <button class="btn btn-primary" onclick="downloadYearEnd()">Download for Excel</button>
+        </div>
+        <p style="font-size:13px;margin-top:12px">Vans included: <strong>${vans.length ? vans.map(_countEsc).join(', ') : 'none yet'}</strong></p>
+        ${missing ? `<p style="font-size:13px;color:var(--coral-dark)">${missing} item${missing !== 1 ? 's have' : ' has'} no warehouse count in these dates, so the total there is vans only.</p>` : ''}
+        ${cut ? '<p style="font-size:13px;color:var(--coral-dark)">Only the 50 most recent counts can be loaded, so earlier counts in these dates may be missing.</p>' : ''}
+      </div>
+      <div class="card" style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px">
+        <thead><tr><th style="${td};text-align:left">Item</th><th style="${td};text-align:right">Warehouse</th><th style="${td};text-align:right">Vans</th><th style="${td};text-align:right">Total</th></tr></thead>
+        <tbody>${list.map(x => `<tr><td style="${td}">${_countEsc(x.label)} <span style="color:var(--gray-400)">${_countEsc(x.unit)}</span></td><td style="${td};text-align:right">${x.wh === null ? '<span style="color:var(--coral-dark)">Not counted</span>' : x.wh}</td><td style="${td};text-align:right">${x.van}</td><td style="${td};text-align:right;font-weight:600">${x.total}</td></tr>`).join('')}</tbody>
+      </table></div>
+      <button class="btn btn-ghost" onclick="renderInventoryCount()">← Back to counts</button>`;
+  } catch (e) {
+    console.error(e);
+    if (_stale(gen)) return;
+    main.innerHTML = '<div class="card">Could not load the year-end totals. <button class="btn btn-ghost btn-sm" onclick="renderYearEnd()">Try again</button></div>';
+  }
+}
+function downloadYearEnd() {
+  if (!_yearEnd) return;
+  const { list, vans, from, to } = _yearEnd;
+  const q = v => { let s = String(v); if (typeof v === 'string' && /^[=+\-@]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+  const lines = [['Category', 'Item', 'Unit', 'Warehouse', ...vans.map(v => 'Van - ' + v), 'Vans total', 'Total']]
+    .concat(list.map(x => [x.category, x.label, x.unit, x.wh === null ? 'Not counted' : x.wh, ...vans.map(v => x.vans[v] ?? ''), x.van, x.total]));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.map(l => l.map(q).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+  a.download = `Year-End Supply Totals ${from} to ${to}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
 
 // ── Inventory count helper calculator ───────────────────────────────────────
 // Floating widget so warehouse staff can add up multiple boxes/areas without
@@ -3766,7 +3948,7 @@ async function startCount() {
     const supplies = await fetch('/api/supplies').then(r=>r.json());
     supplies.forEach(s => items.push({ id:'S-'+s.id, label:s.name, tag:'supply-'+s.id, type:'supply', expected:s.quantity, expectedLabel:`${s.quantity} ${s.unit}`, unit:s.unit, category:s.category, supplyId:s.id, source:'supply_items' }));
   }
-  _countSessions.inventory_count = { areas, items, startedAt: new Date().toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}), counts:{} };
+  _countSessions.inventory_count = { ownerId: _currentStaffId, areas, items, startedAt: new Date().toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}), counts:{} };
   renderCountInProgress();
 }
 
@@ -3790,7 +3972,7 @@ function renderCountInProgress() {
       </div>
     </div>`;
   }
-  const countTitle = _countReturnTarget === 'amenities_inventory' ? '<i class="ic" data-lucide="clipboard-list"></i> Amenities Count — Count in progress'
+  const countTitle = s.van ? `Van count — ${_countEsc(s.van)}` : _countReturnTarget === 'amenities_inventory' ? '<i class="ic" data-lucide="clipboard-list"></i> Amenities Count — Count in progress'
     : _countReturnTarget === 'weekly_inventory' ? '<i class="ic" data-lucide="clipboard-list"></i> Weekly Inventory Count — Count in progress'
     : _countReturnTarget === 'store' ? '<i class="ic" data-lucide="clipboard-list"></i> Store Count — Count in progress'
     : '<i class="ic" data-lucide="clipboard-list"></i> Loaner &amp; Supply Counts — Count in progress';
@@ -3802,6 +3984,7 @@ function renderCountInProgress() {
     <div class="card">
       <div class="count-progress"><div class="count-progress-bar" style="width:${pct}%"></div></div>
       <div style="font-size:12px;color:var(--gray-400);margin-bottom:1rem">${pct}% complete · Started ${s.startedAt}</div>
+      ${_countReturnTarget === 'inventory_count' ? '<div id="count-save-status" style="font-size:12px;margin:-8px 0 1rem"></div>' : ''}
       ${(_countReturnTarget !== 'amenities_inventory' && _countReturnTarget !== 'store') ? `<div style="background:var(--gray-50);border:0.5px solid var(--gray-200);border-radius:var(--radius-sm);padding:10px 12px;margin-bottom:1rem">
         <label style="margin-bottom:4px">Quick scan — scan a QR code to jump to that item</label>
         <input type="text" id="count-scan-input" placeholder="Scan QR code here..." autocomplete="off" autocapitalize="off" onkeydown="if(event.key==='Enter')processCountScan()" style="margin-bottom:0">
@@ -3811,17 +3994,18 @@ function renderCountInProgress() {
   html += `<div style="margin-top:1.25rem">
       <label style="margin-bottom:4px"><i class="ic" data-lucide="mail"></i> Note for Kristin (optional)</label>
       <div style="font-size:11px;color:var(--gray-400);margin-bottom:6px">e.g. a new item that was ordered and needs to be added — this emails Kristin directly, separate from the count itself.</div>
-      <textarea id="count-notes-input" rows="3" placeholder="Anything Kristin should know about this count..." style="width:100%;resize:vertical" oninput="if(_countSessions[_countReturnTarget])_countSessions[_countReturnTarget].notes=this.value">${s.notes ? s.notes.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])) : ''}</textarea>
+      <textarea id="count-notes-input" rows="3" placeholder="Anything Kristin should know about this count..." style="width:100%;resize:vertical" oninput="if(_countSessions[_countReturnTarget]){_countSessions[_countReturnTarget].notes=this.value;saveCountDraft()}">${s.notes ? s.notes.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])) : ''}</textarea>
     </div>`;
   html += `<div style="display:flex;gap:8px;margin-top:1.25rem"><button class="btn btn-ghost" onclick="cancelCount()">Cancel count</button><button class="btn btn-primary btn-full" onclick="finalizeCount()">Finalize & generate report</button></div></div>`;
   html += calcWidgetHtml();
   document.getElementById('main-content').innerHTML = html;
   positionCalcWidget();
+  saveCountDraft();
   document.getElementById('count-scan-input')?.focus();
 }
 
 function countLoaner(itemId, found) { _countSessions[_countReturnTarget].counts[itemId] = found; renderCountInProgress(); document.getElementById('count-scan-input')?.focus(); }
-function countSupply(itemId, val) { const qty = parseInt(val); if (!isNaN(qty) && qty >= 0) _countSessions[_countReturnTarget].counts[itemId] = qty; else delete _countSessions[_countReturnTarget].counts[itemId]; }
+function countSupply(itemId, val) { if (!_countSessions[_countReturnTarget]) return; const qty = parseInt(val); if (!isNaN(qty) && qty >= 0) _countSessions[_countReturnTarget].counts[itemId] = qty; else delete _countSessions[_countReturnTarget].counts[itemId]; saveCountDraft(); }
 
 function processCountScan() {
   const input = document.getElementById('count-scan-input');
@@ -3854,6 +4038,7 @@ function goToWeeklyCount() {
 
 async function cancelCount() {
   if (!await confirmModal('Cancel this count? Progress will be lost.',{confirmLabel:'Cancel count',cancelLabel:'Keep counting',danger:true})) return;
+  clearCountDraft(_countSessions[_countReturnTarget]);
   _countSessions[_countReturnTarget] = null;
   if (_countReturnTarget === 'amenities_inventory' || _countReturnTarget === 'weekly_inventory') showTab(_countReturnTarget);
   else if (_countReturnTarget === 'store') showTab(currentTab === 'store' ? 'store' : 'cleaning_inventory');
@@ -3863,6 +4048,7 @@ async function cancelCount() {
 async function finalizeCount() {
   const s = _countSessions[_countReturnTarget];
   if (!s) return;
+  if (s.van) return finalizeVanCount(s);
   const variances = []; let matchCount = 0;
   s.items.forEach(item => {
     const counted = s.counts.hasOwnProperty(item.id) ? s.counts[item.id] : null;
@@ -3878,6 +4064,8 @@ async function finalizeCount() {
   const payload = { areas:s.areas.join(', '), started_at:s.startedAt, item_count:totalCounted, variances:variances.length, details:JSON.stringify({counts:s.counts,items:s.items,variances}), performed_by:_currentStaffName, notes:(s.notes||'').trim() };
   try {
     const res = await fetch('/api/inventory-counts', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    // If the server didn't accept the count, keep it on screen to retry.
+    if (!res.ok) throw new Error(`Count not saved (HTTP ${res.status})`);
     const saved = await res.json();
     // Make every physical count the new source of truth — set each counted
     // supply item's on-hand quantity to exactly what was found, instead of
@@ -3925,6 +4113,7 @@ async function finalizeCount() {
       console.error('[Inventory Count] Failed to update on-hand quantity for:', failedUpdates);
       notify(`Count saved, but ${failedUpdates.length} item${failedUpdates.length!==1?'s':''} could not be updated in inventory (${failedUpdates.map(f=>f.label).join(', ')}). Let Kristin know so it can be fixed by hand.`);
     }
+    clearCountDraft(s);
     _countSessions[_countReturnTarget] = null;
     const isBlindCount = _countReturnTarget === 'amenities_inventory' || _countReturnTarget === 'weekly_inventory';
     const canSeeResults = userRoles.includes('admin') || userRoles.includes('manager');
@@ -4001,6 +4190,7 @@ async function viewPastCount(countId, returnTarget) {
   const res = await fetch(`/api/inventory-counts/${countId}`);
   const c = await res.json();
   const details = JSON.parse(c.details||'{}');
+  if (String(c.areas||'').startsWith(_VAN_AREA)) { renderVanCountDetail(c, details); return; }
   renderCountReport({ ...c, variances_list: details.variances||[], matchCount: c.item_count-(details.variances||[]).length, totalCounted:c.item_count, items:details.items||[], counts:details.counts||{} });
 }
 
