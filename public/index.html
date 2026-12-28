@@ -910,7 +910,7 @@ const TABS = {
   inspector: ['weekly_inventory', 'store'],
   manager: ['admin_dashboard', 'pack_history', 'pack_productivity', 'pack_emergency', 'cancelled_reservations', 'linen_count'],
   store_manager: ['store'],
-  coordinator: ['inventory_count', 'maint_orders'],
+  coordinator: ['inventory_count', 'supply_scan', 'maint_orders'],
   housekeeping_orders: ['orders', 'amenities_inventory', 'cleaning_inventory'],
   linen_inventory: ['linen_inventory', 'linen_count'],
   supply_counts: ['supply_scan'],
@@ -3045,7 +3045,7 @@ async function printAllQRCodes(kind) {
   const endpoint = kind === 'hk' ? '/api/hk-supplies' : '/api/supplies';
   const label = kind === 'hk' ? 'Housekeeping Supplies' : 'Maintenance supply';
   try {
-    const items = await fetch(endpoint).then(r=>r.json());
+    const items = activeSupplies(await fetch(endpoint).then(r=>r.json()));
     const withQR = items.filter(i => i.qr_code);
     const missing = items.filter(i => !i.qr_code);
     if (!withQR.length) { msg.textContent = 'No QR codes found for these items.'; return; }
@@ -3107,6 +3107,7 @@ async function printSupplyQRCodes() {
   msg.style.color = 'var(--gray-400)'; msg.textContent = 'Loading...';
   try {
     const items = await fetch('/api/supplies/qr-sheet').then(r=>r.json());
+    items.splice(0, items.length, ...activeSupplies(items));
     if (!items.length) { msg.textContent = 'No maintenance supply items found.'; return; }
     const win = window.open('', '_blank');
     const cards = items.map(i => `
@@ -3235,7 +3236,7 @@ function checkPendingSupplyScan() {
   const pending = sessionStorage.getItem('pendingSupplyScan');
   if (!pending) return;
   sessionStorage.removeItem('pendingSupplyScan');
-  if (!userRoles.includes('maintenance') && !userRoles.includes('admin') && !userRoles.includes('supply_counts')) return;
+  if (!userRoles.includes('maintenance') && !userRoles.includes('admin') && !userRoles.includes('coordinator') && !userRoles.includes('supply_counts')) return;
   setTimeout(() => { showTab('supply_scan'); setTimeout(() => { const id = parseInt(pending); if (id) openSupplyTxFromScan(id); }, 300); }, 300);
 }
 
@@ -3383,9 +3384,204 @@ function renderLoanerSessionLog() {
 // ── SupplyTrack ───────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════════
 
+// ── Removed maintenance items ──
+// Removing keeps the record and its history but files it under a "Removed: "
+// category, which every screen skips. The name has to stay on record: at
+// startup the server re-adds any item from the original Streamline import whose
+// name it can't find. For the same reason a rename leaves the old name behind
+// as a hidden record. Threshold -1 keeps these out of low-stock counts.
+const _REMOVED = 'Removed: ';
+const _OLD_NAME = 'Removed: (old name)';
+let _removedSupplies = [];
+function isRemovedSupply(s) { return String((s && s.category) || '').startsWith(_REMOVED); }
+function activeSupplies(list) { return Array.isArray(list) ? list.filter(s => !isRemovedSupply(s)) : list; }
+const _nameKey = v => String(v || '').trim().toLowerCase();
+
 async function loadSupplies() {
   const res = await fetch('/api/supplies');
-  _supplies = await res.json();
+  const all = await res.json();
+  _supplies = activeSupplies(all);
+  _removedSupplies = all.filter(isRemovedSupply);
+  loadItemChanges(all);
+}
+async function _supplySend(url, method, body) {
+  const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: _currentPin, staff_name: _currentStaffName, ...body }) });
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+function _refreshSupplyScreen() { renderItemChanges(); renderSupplyCards(); renderLowStockCards(); renderRemovedSupplies(); }
+
+// ── Item changes made by Coordinators ──
+// The server only accepts item changes from an admin sign-in. A Coordinator
+// makes all their changes here, sends them as one batch (saved as an
+// "item changes" record), and an admin applies the whole batch with one tap.
+const _CHANGES_AREA = 'item changes';
+let _itemChanges = [];
+let _waitingBatches = [];
+function canRequestItemChanges() { return userRoles.includes('coordinator') && !userRoles.includes('admin'); }
+function canEditItems() { return userRoles.includes('admin') || canRequestItemChanges(); }
+function _changesKey() { return 'sbr_item_changes_' + _currentStaffId; }
+function _saveItemChanges() {
+  try { localStorage.setItem(_changesKey(), JSON.stringify(_itemChanges)); }
+  catch (e) { notify('Could not save this change on the device. Send your changes before you leave this screen.', 'error'); }
+}
+function changeIsDone(c, all) {
+  if (c.op === 'add') return all.some(s => !isRemovedSupply(s) && _nameKey(s.name) === _nameKey(c.name));
+  const s = all.find(x => x.id === c.id);
+  if (!s) return true;
+  if (c.op === 'delete') return isRemovedSupply(s);
+  return s.name === c.name && s.category === c.category && s.unit === c.unit && s.low_stock_threshold === c.low_stock_threshold && !!s.alert_on_low_stock === !!c.alert_on_low_stock;
+}
+function loadItemChanges(all) {
+  if (!canRequestItemChanges()) { _itemChanges = []; return; }
+  try { _itemChanges = JSON.parse(localStorage.getItem(_changesKey()) || '[]'); } catch (e) { _itemChanges = []; }
+  if (!Array.isArray(_itemChanges)) _itemChanges = [];
+  const n = _itemChanges.length;
+  _itemChanges = _itemChanges.filter(c => !(c.sent && changeIsDone(c, all)));
+  if (_itemChanges.length !== n) _saveItemChanges();
+}
+function _changeText(c) {
+  if (c.op === 'add') return `Add ${c.name}`;
+  if (c.op === 'delete') return `Delete ${c.was}`;
+  return c.was !== c.name ? `Rename ${c.was} to ${c.name}` : `Update ${c.name}`;
+}
+function queueItemChange(c) {
+  // A newer change to the same item replaces one that hasn't been sent.
+  _itemChanges = _itemChanges.filter(x => x.sent || !(c.id ? x.id === c.id : x.key === c.key));
+  _itemChanges.push({ key: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), ...c, sent: false });
+  _saveItemChanges(); _refreshSupplyScreen();
+}
+function undoItemChange(key) {
+  _itemChanges = _itemChanges.filter(c => c.key !== key);
+  _saveItemChanges(); _refreshSupplyScreen();
+}
+let _sendingChanges = false;
+async function sendItemChanges() {
+  const batch = _itemChanges.filter(c => !c.sent);
+  if (!batch.length || _sendingChanges) return;
+  _sendingChanges = true;
+  try {
+    const res = await fetch('/api/inventory-counts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      areas: _CHANGES_AREA, item_count: batch.length, variances: 0, performed_by: _currentStaffName, notes: '',
+      started_at: new Date().toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+      details: JSON.stringify({ counts: {}, items: [], variances: [], changes: batch.map(({ sent, ...c }) => c) }) }) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    batch.forEach(c => { c.sent = true; });
+    _saveItemChanges(); _refreshSupplyScreen();
+    notify(`${batch.length} change${batch.length !== 1 ? 's' : ''} sent.`, 'ok');
+  } catch (e) { console.error(e); notify('Could not send your changes. They are still saved here, so please try again.', 'error'); }
+  finally { _sendingChanges = false; }
+}
+function _doneBatches() { try { return JSON.parse(localStorage.getItem('sbr_item_batches_done') || '[]'); } catch (e) { return []; } }
+function _markBatchesDone(ids) { try { localStorage.setItem('sbr_item_batches_done', JSON.stringify([..._doneBatches(), ...ids].slice(-200))); } catch (e) {} }
+async function loadWaitingBatches() {
+  _waitingBatches = [];
+  if (!userRoles.includes('admin')) return;
+  try {
+    const list = await fetch('/api/inventory-counts').then(x => x.json());
+    const done = _doneBatches(), since = _localDay(-7);
+    const recs = list.filter(c => c.areas === _CHANGES_AREA && String(c.created_at).slice(0, 10) >= since && !done.includes(c.id)).sort((a, b) => a.id - b.id);
+    const full = await Promise.all(recs.map(c => fetch(`/api/inventory-counts/${c.id}`).then(x => x.json())));
+    const all = [..._supplies, ..._removedSupplies], seen = new Set();
+    // Newest change to an item wins; anything already in place is skipped.
+    for (const c of full.reverse()) {
+      const changes = (JSON.parse(c.details || '{}').changes || []).filter(x => ['add', 'edit', 'delete'].includes(x.op));
+      const open = changes.filter(x => { const k = x.op === 'add' ? 'n:' + _nameKey(x.name) : x.id; if (seen.has(k)) return false; seen.add(k); return !changeIsDone(x, all); });
+      if (open.length) _waitingBatches.unshift({ id: c.id, by: c.performed_by || 'Staff', changes: open });
+    }
+  } catch (e) { console.error(e); notify('Could not check for item changes from your team.', 'error'); }
+}
+function renderItemChanges() {
+  const el = document.getElementById('item-changes'); if (!el) return;
+  const row = (c, btn) => `<div class="row"><div class="row-main"><div class="row-title" style="font-size:13px">${_countEsc(_changeText(c))}</div></div>${btn}</div>`;
+  if (userRoles.includes('admin')) {
+    const n = _waitingBatches.reduce((a, b) => a + b.changes.length, 0);
+    el.innerHTML = !n ? '' : `<div class="card"><div class="card-title">${n} item change${n !== 1 ? 's' : ''} waiting</div>
+      ${_waitingBatches.map(b => `<div style="font-size:12px;font-weight:600;margin-top:8px">From ${_countEsc(b.by)}</div>${b.changes.map(c => row(c, '')).join('')}`).join('')}
+      <div style="display:flex;gap:8px;margin-top:1rem"><button class="btn btn-ghost" onclick="dismissWaitingBatches()">Decline all</button><button class="btn btn-primary btn-full" id="apply-changes-btn" onclick="applyWaitingBatches()">Apply all</button></div></div>`;
+    return;
+  }
+  const fresh = _itemChanges.filter(c => !c.sent), sent = _itemChanges.filter(c => c.sent);
+  el.innerHTML = !_itemChanges.length ? '' : `<div class="card"><div class="card-title">Your item changes</div>
+    ${fresh.map(c => row(c, `<button class="btn btn-ghost btn-sm" onclick="undoItemChange('${c.key}')">Undo</button>`)).join('')}
+    ${fresh.length ? `<button class="btn btn-primary btn-full" style="margin-top:1rem" onclick="sendItemChanges()">Send ${fresh.length} change${fresh.length !== 1 ? 's' : ''}</button><p style="font-size:12px;color:var(--gray-700);margin-top:8px">Saved on this device. Make all your changes, then send them together.</p>` : ''}
+    ${sent.length ? `<p style="font-size:13px;margin-top:10px">${sent.length} sent, waiting for an admin to apply.</p>` : ''}</div>`;
+}
+async function _freeName(name, exceptId) {
+  const hit = [..._supplies, ..._removedSupplies].find(s => s.id !== exceptId && _nameKey(s.name) === _nameKey(name));
+  if (!hit) return null;
+  if (hit.category !== _OLD_NAME) return hit;
+  await _supplySend(`/api/supplies/${hit.id}`, 'PUT', { name: `${hit.name} (old name ${hit.id})`, category: _OLD_NAME, unit: hit.unit, low_stock_threshold: -1, alert_on_low_stock: false });
+  return null;
+}
+async function applyItemChange(c, by) {
+  await loadSupplies();
+  if (changeIsDone(c, [..._supplies, ..._removedSupplies])) return;
+  const staff_name = `${by} (applied by ${_currentStaffName})`;
+  const f = { name: c.name, category: c.category, unit: c.unit, low_stock_threshold: c.low_stock_threshold, alert_on_low_stock: c.alert_on_low_stock, staff_name };
+  if (c.op === 'add') {
+    const taken = await _freeName(c.name);
+    if (taken) await _supplySend(`/api/supplies/${taken.id}`, 'PUT', f); // deleted earlier: bring it back
+    else await _supplySend('/api/supplies', 'POST', { ...f, quantity: c.quantity || 0 });
+    return;
+  }
+  const item = _supplies.find(s => s.id === c.id);
+  if (!item) throw new Error('item is no longer on the list');
+  if (c.op === 'delete') {
+    await _supplySend(`/api/supplies/${item.id}`, 'PUT', { name: item.name, category: _REMOVED + item.category, unit: item.unit, low_stock_threshold: -1, alert_on_low_stock: false, staff_name });
+    return;
+  }
+  if (await _freeName(c.name, item.id)) throw new Error('that name is already used');
+  await _supplySend(`/api/supplies/${item.id}`, 'PUT', f);
+  if (_nameKey(item.name) !== _nameKey(c.name) || item.name !== c.name)
+    await _supplySend('/api/supplies', 'POST', { name: item.name, category: _OLD_NAME, unit: 'units', quantity: 0, low_stock_threshold: -1, alert_on_low_stock: false, staff_name });
+}
+let _applyingChanges = false;
+async function applyWaitingBatches() {
+  if (_applyingChanges) return;
+  _applyingChanges = true;
+  const jobs = _waitingBatches.flatMap(b => b.changes.map(c => ({ c, by: b.by })));
+  const failed = []; let n = 0;
+  for (const { c, by } of jobs) {
+    const btn = document.getElementById('apply-changes-btn'); if (btn) { btn.disabled = true; btn.textContent = `Applying ${++n} of ${jobs.length}…`; }
+    try { await applyItemChange(c, by); } catch (e) { console.error(e); failed.push(`${_changeText(c)} (${e.message})`); }
+  }
+  if (!failed.length) _markBatchesDone(_waitingBatches.map(b => b.id));
+  _applyingChanges = false;
+  await loadSupplies(); await loadWaitingBatches(); _refreshSupplyScreen();
+  if (failed.length) notify(`${jobs.length - failed.length} applied. Failed: ${failed.join('; ')}`, 'error');
+  else notify(`${jobs.length} change${jobs.length !== 1 ? 's' : ''} applied.`, 'ok');
+}
+async function dismissWaitingBatches() {
+  if (!await confirmModal('Decline all of these item changes? Nothing on the list will change.', { confirmLabel: 'Decline all', danger: true })) return;
+  _markBatchesDone(_waitingBatches.map(b => b.id)); _waitingBatches = []; renderItemChanges();
+}
+
+async function removeSupplyItem(id) {
+  const item = _supplies.find(s => s.id === id); if (!item) return;
+  if (canRequestItemChanges()) { queueItemChange({ op: 'delete', id, was: item.name }); return; }
+  const stock = item.quantity > 0 ? ` The app shows ${item.quantity} ${item.unit} in the warehouse.` : '';
+  if (!await confirmModal(`Delete ${item.name}?${stock} It will be taken off the list and out of counts and orders. You can bring it back from the Deleted tab.`, { confirmLabel: 'Delete', danger: true })) return;
+  try {
+    await _supplySend(`/api/supplies/${id}`, 'PUT', { name: item.name, category: _REMOVED + item.category, unit: item.unit, low_stock_threshold: -1, alert_on_low_stock: false });
+    await loadSupplies(); _refreshSupplyScreen();
+    notify(`${item.name} was deleted.`, 'ok');
+  } catch (e) { notify(`Could not delete ${item.name}: ${e.message}`, 'error'); }
+}
+async function restoreSupplyItem(id) {
+  const item = _removedSupplies.find(s => s.id === id); if (!item) return;
+  try {
+    await _supplySend(`/api/supplies/${id}`, 'PUT', { name: item.name, category: item.category.slice(_REMOVED.length) || 'General', unit: item.unit, low_stock_threshold: 0, alert_on_low_stock: true });
+    await loadSupplies(); _refreshSupplyScreen();
+    notify(`${item.name} is back on the list. Its low-stock level was reset to 0.`, 'ok');
+  } catch (e) { notify(`Could not restore ${item.name}: ${e.message}`, 'error'); }
+}
+function renderRemovedSupplies() {
+  const el = document.getElementById('supply-removed-list'); if (!el) return;
+  const items = _removedSupplies.filter(s => s.category !== _OLD_NAME);
+  el.innerHTML = items.length ? '<div class="card">' + items.map(s => `<div class="row"><div class="row-main"><div class="row-title">${_countEsc(s.name)}</div><div class="row-sub">${_countEsc(s.category.slice(_REMOVED.length))}</div></div><button class="btn btn-ghost btn-sm" onclick="restoreSupplyItem(${s.id})">Restore</button></div>`).join('') + '</div>' : '<div class="empty">No deleted items</div>';
 }
 
 async function renderSupplyScan(gen) {
@@ -3396,24 +3592,31 @@ async function renderSupplyScan(gen) {
   document.getElementById('main-content').innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem">
       <div style="font-size:15px;font-weight:600"><i class="ic" data-lucide="wrench"></i> Maintenance Supply</div>
-      ${userRoles.includes('admin')?`<button class="btn btn-primary btn-sm" onclick="showAddSupplyModal()">+ Add Item</button>`:''}
+      ${canEditItems()?`<button class="btn btn-primary btn-sm" onclick="showAddSupplyModal()">+ Add Item</button>`:''}
     </div>
+    <div id="item-changes"></div>
     <div class="subtab-bar">
       <button class="subtab active" id="st-inventory" onclick="supplySubtab('inventory')">Inventory</button>
       <button class="subtab" id="st-log" onclick="supplySubtab('log')">Activity Log</button>
       <button class="subtab" id="st-lowstock" onclick="supplySubtab('lowstock')"><i class="ic" data-lucide="triangle-alert"></i> Low Stock</button>
+      ${userRoles.includes('admin')?`<button class="subtab" id="st-removed" onclick="supplySubtab('removed')">Deleted</button>`:''}
     </div>
+    <div id="sv-removed" style="display:none"><div id="supply-removed-list"></div></div>
     <div id="sv-inventory">${catFilter}<div id="supply-cards" class="supply-grid"></div></div>
     <div id="sv-log" style="display:none"><div id="supply-log-table"></div></div>
     <div id="sv-lowstock" style="display:none"><div id="supply-lowstock-cards" class="supply-grid"></div></div>`;
   renderSupplyCards();
+  await loadWaitingBatches();
+  if (_stale(gen)) return;
+  renderItemChanges();
 }
 
 function supplySubtab(tab) {
-  ['inventory','log','lowstock'].forEach(t => {
-    document.getElementById('sv-'+t).style.display = t===tab?'block':'none';
-    document.getElementById('st-'+t).classList.toggle('active', t===tab);
+  ['inventory','log','lowstock','removed'].forEach(t => {
+    const pane = document.getElementById('sv-'+t); if (pane) pane.style.display = t===tab?'block':'none';
+    document.getElementById('st-'+t)?.classList.toggle('active', t===tab);
   });
+  if (tab==='removed') renderRemovedSupplies();
   if (tab==='log') loadSupplyLog();
   if (tab==='lowstock') renderLowStockCards();
 }
@@ -3423,12 +3626,13 @@ function renderSupplyCards() {
   const items = filter ? _supplies.filter(s=>s.category===filter) : _supplies;
   const grid = document.getElementById('supply-cards');
   if (!grid) return;
-  if (!items.length) { grid.innerHTML='<p style="color:var(--gray-400);font-style:italic;grid-column:1/-1">No items found. '+(userRoles.includes('admin')?'Add one above.':'')+'</p>'; return; }
+  if (!items.length) { grid.innerHTML='<p style="color:var(--gray-400);font-style:italic;grid-column:1/-1">No items found. '+(canEditItems()?'Add one above.':'')+'</p>'; return; }
   grid.innerHTML = items.map(item => {
     const low = item.quantity <= item.low_stock_threshold;
+    const change = _itemChanges.filter(c => c.id === item.id).pop();
     return `<div class="supply-card ${low?'low-stock':''}">
       <div class="supply-card-top">
-        <div class="supply-name">${item.name}</div>
+        <div class="supply-name">${_countEsc(item.name)}${change ? `<div style="font-size:11px;font-weight:600;color:var(--coral-dark)">${change.op === 'delete' ? 'Will be deleted' : change.name !== item.name ? 'New name: ' + _countEsc(change.name) : 'Will be updated'}</div>` : ''}</div>
         ${low?'<span class="badge badge-out" style="font-size:10px">LOW</span>':''}
       </div>
       <div class="supply-cat">${item.category}</div>
@@ -3438,7 +3642,7 @@ function renderSupplyCards() {
       <div class="supply-actions">
         <button class="btn btn-danger" onclick="showSupplyTxModal(${item.id},'take')"><i class="ic" data-lucide="arrow-up-from-line"></i> Take</button>
         <button class="btn btn-primary" style="background:var(--green);border-color:var(--green-dark);color:var(--green-dark)" onclick="showSupplyTxModal(${item.id},'restock')"><i class="ic" data-lucide="arrow-down-to-line"></i> Restock</button>
-        ${userRoles.includes('admin')?`<button class="btn btn-ghost" onclick="showSupplyQR(${item.id})"><i class="ic" data-lucide="qr-code"></i></button><button class="btn btn-ghost" onclick="showEditSupplyModal(${item.id})"><i class="ic" data-lucide="pencil"></i></button>`:''}
+        ${userRoles.includes('admin')?`<button class="btn btn-ghost" onclick="showSupplyQR(${item.id})"><i class="ic" data-lucide="qr-code"></i></button>`:''}${canEditItems() && !(change && change.sent)?`<button class="btn btn-ghost" onclick="showEditSupplyModal(${item.id})">Edit</button><button class="btn btn-ghost" style="color:var(--coral-dark)" onclick="removeSupplyItem(${item.id})">Delete</button>`:''}
       </div>
     </div>`;
   }).join('');
@@ -3509,11 +3713,37 @@ async function saveSupplyItem() {
   const body = { pin:_currentPin, name:document.getElementById('supply-name').value.trim(), category:document.getElementById('supply-category').value.trim()||'General', unit:document.getElementById('supply-unit').value.trim()||'units', low_stock_threshold:parseInt(document.getElementById('supply-threshold').value), quantity:parseInt(document.getElementById('supply-init-qty').value||'0') };
   if (target === 'supply') body.alert_on_low_stock = document.getElementById('supply-alert-toggle').checked;
   if (!body.name) { notify('Please enter an item name.'); return; }
+  let renamedFrom = '';
+  if (target === 'supply') {
+    const same = s => _nameKey(s.name) === _nameKey(body.name) && String(s.id) !== String(editId);
+    if (_supplies.some(same)) { notify(`${body.name} is already on the list.`, 'error'); return; }
+    const gone = _removedSupplies.find(same);
+    if (canRequestItemChanges()) {
+      if (_itemChanges.some(c => c.op !== 'delete' && String(c.id || '') !== String(editId) && _nameKey(c.name) === _nameKey(body.name))) { notify(`You already have a change that uses the name ${body.name}.`, 'error'); return; }
+      const item = editId ? _supplies.find(s => String(s.id) === String(editId)) : null;
+      if (editId && !item) return;
+      const { pin, quantity, ...fields } = body;
+      queueItemChange(item ? { op: 'edit', id: item.id, was: item.name, ...fields } : { op: 'add', ...fields, quantity });
+      closeSupplyItemModal(); return;
+    }
+    if (gone && gone.category !== _OLD_NAME) { notify(`${gone.name} was deleted earlier. Open the Deleted tab and tap Restore.`, 'error'); return; }
+    const before = editId ? _supplies.find(s => String(s.id) === String(editId)) : null;
+    if (before && before.name !== body.name) renamedFrom = before.name;
+    // Going back to a name held by a hidden old-name record: free it first.
+    if (gone) {
+      try { await _supplySend(`/api/supplies/${gone.id}`, 'PUT', { name: `${gone.name} (old name ${gone.id})`, category: _OLD_NAME, unit: gone.unit, low_stock_threshold: -1, alert_on_low_stock: false }); }
+      catch (e) { notify(`Could not save: ${e.message}`, 'error'); return; }
+    }
+  }
   const res = editId
     ? await fetch(`${endpoint}/${editId}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
     : await fetch(endpoint, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const data = await res.json();
   if (data.error) { notify(data.error); return; }
+  if (renamedFrom) {
+    try { await _supplySend('/api/supplies', 'POST', { name: renamedFrom, category: _OLD_NAME, unit: 'units', quantity: 0, low_stock_threshold: -1, alert_on_low_stock: false }); }
+    catch (e) { console.error(e); notify(`The new name was saved, but the old name (${renamedFrom}) could come back later. Let Kristin know.`, 'error'); }
+  }
   closeSupplyItemModal();
   if (target === 'hk') { await loadHKSupplies(); renderHKCards(); }
   else { await loadSupplies(); renderSupplyCards(); }
@@ -3634,13 +3864,17 @@ function updateCountSaveStatus() {
 
 async function renderInventoryCount(gen) {
   const pastRes = await fetch('/api/inventory-counts');
-  const pastCounts = await pastRes.json();
+  const pastCounts = (await pastRes.json()).filter(c => c.areas !== _CHANGES_AREA);
   if (_stale(gen)) return;
   // Shared device: don't open someone else's count once it's safely saved.
   const openCount = _countSessions.inventory_count;
   if (openCount && openCount.ownerId !== _currentStaffId && !openCount.saveFailed) _countSessions.inventory_count = null;
   if (!_countSessions.inventory_count) _countSessions.inventory_count = loadCountDraft();
-  if (_countSessions.inventory_count) { _countReturnTarget = 'inventory_count'; renderCountInProgress(); return; }
+  if (_countSessions.inventory_count) {
+    await refreshOpenCountItems(_countSessions.inventory_count);
+    if (_stale(gen)) return;
+    _countReturnTarget = 'inventory_count'; renderCountInProgress(); return;
+  }
   let pastHtml = '';
   if (pastCounts.length) {
     pastHtml = `<div class="card"><div class="card-title">Past counts</div>` +
@@ -3689,15 +3923,36 @@ let _countReturnTarget = 'inventory_count';
 // view adds the two together.
 const _VAN_AREA = 'van: ';
 function _countEsc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-// Maintenance staff count vans; only office roles may replace warehouse numbers.
+// Anyone with Maintenance checked counts a van and never replaces warehouse
+// numbers, whatever else is checked on their profile.
 function canCountWarehouse() {
-  return !userRoles.includes('maintenance') || ['admin', 'coordinator', 'supply_counts'].some(x => userRoles.includes(x));
+  return !userRoles.includes('maintenance');
 }
 function canSeeYearEnd() { return ['admin', 'coordinator', 'supply_counts'].some(x => userRoles.includes(x)); }
 
+// Reopening a count picks up items added, renamed or deleted since it began.
+// Anything already counted always stays.
+async function refreshOpenCountItems(s) {
+  if (!s || !(s.van || s.areas.includes('supplies'))) return;
+  let list;
+  try { const res = await fetch('/api/supplies'); if (!res.ok) return; list = activeSupplies(await res.json()); } catch (e) { return; }
+  if (!Array.isArray(list) || !list.length) return;
+  const old = new Map(s.items.map(i => [i.id, i]));
+  const live = new Set(list.map(x => 'S-' + x.id));
+  const fresh = list.map(x => {
+    const id = 'S-' + x.id;
+    const base = old.get(id) || (s.van
+      ? { id, tag: 'supply-' + x.id, type: 'supply', supplyId: x.id }
+      : { id, tag: 'supply-' + x.id, type: 'supply', supplyId: x.id, source: 'supply_items', expected: x.quantity, expectedLabel: `${x.quantity} ${x.unit}` });
+    return { ...base, label: x.name, unit: x.unit, category: x.category };
+  });
+  s.items = [...s.items.filter(i => i.type === 'loaner'), ...fresh,
+    ...s.items.filter(i => i.type !== 'loaner' && !live.has(i.id) && s.counts.hasOwnProperty(i.id))];
+}
+
 async function startVanCount() {
   if (!_currentStaffName) { notify('Please sign in again before you start a van count.', 'error'); return; }
-  const supplies = await fetch('/api/supplies').then(r => r.json());
+  const supplies = activeSupplies(await fetch('/api/supplies').then(r => r.json()));
   if (!Array.isArray(supplies) || !supplies.length) { notify('Could not load the supply list. Please try again.'); return; }
   _countReturnTarget = 'inventory_count';
   _countSessions.inventory_count = {
@@ -3716,7 +3971,7 @@ async function finalizeVanCount(s) {
   _vanSubmitting = true;
   try {
     const payload = { areas: s.areas[0], started_at: s.startedAt, item_count: n, variances: 0,
-      details: JSON.stringify({ location: 'van', counts: s.counts, items: s.items.filter(i => s.counts.hasOwnProperty(i.id)), variances: [] }),
+      details: JSON.stringify({ location: 'van', counts: s.counts, van_items: s.items.filter(i => s.counts.hasOwnProperty(i.id)), variances: [] }),
       performed_by: s.van, notes: (s.notes || '').trim() };
     const res = await fetch('/api/inventory-counts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     if (!res.ok) throw new Error(`Van count not saved (HTTP ${res.status})`);
@@ -3733,7 +3988,7 @@ async function finalizeVanCount(s) {
 }
 
 function renderVanCountDetail(c, details) {
-  const rows = (details.items || []).map(i => `<div class="count-row"><div class="count-row-left"><div style="font-size:13px;font-weight:500">${_countEsc(i.label)}</div></div><div class="count-row-right"><strong style="font-size:13px">${details.counts[i.id]} ${_countEsc(i.unit)}</strong></div></div>`).join('');
+  const rows = (details.van_items || details.items || []).map(i => `<div class="count-row"><div class="count-row-left"><div style="font-size:13px;font-weight:500">${_countEsc(i.label)}</div></div><div class="count-row-right"><strong style="font-size:13px">${details.counts[i.id]} ${_countEsc(i.unit)}</strong></div></div>`).join('');
   document.getElementById('main-content').innerHTML = `
     <div style="font-size:15px;font-weight:600;margin-bottom:1rem">Van count — ${_countEsc(c.areas.slice(_VAN_AREA.length))} · ${_countEsc(c.started_at)}</div>
     ${c.notes ? `<div class="card"><div class="card-title">Note left for Kristin</div><div style="font-size:13px;white-space:pre-wrap">${_countEsc(c.notes)}</div></div>` : ''}
@@ -3762,13 +4017,13 @@ async function renderYearEnd(from, to) {
     const full = await Promise.all(picked.map(c => get(`/api/inventory-counts/${c.id}`)));
     const rows = new Map();
     const row = (id, label, unit, category) => { if (!rows.has(id)) rows.set(id, { label, unit: unit || '', category: category || '', wh: null, vans: {} }); return rows.get(id); };
-    supplies.forEach(s => row('S-' + s.id, s.name, s.unit, s.category));
+    activeSupplies(supplies).forEach(s => row('S-' + s.id, s.name, s.unit, s.category));
     const vans = [];
     full.forEach(c => {
       const d = JSON.parse(c.details || '{}');
       const van = String(c.areas).startsWith(_VAN_AREA) ? c.areas.slice(_VAN_AREA.length) : null;
       if (van && !vans.includes(van)) vans.push(van);
-      (d.items || []).forEach(i => {
+      (d.van_items || d.items || []).forEach(i => {
         if (i.type !== 'supply' || !(d.counts || {}).hasOwnProperty(i.id)) return;
         const x = row(i.id, i.label, i.unit, i.category);
         if (van) x.vans[van] = d.counts[i.id]; else x.wh = d.counts[i.id];
@@ -3945,7 +4200,7 @@ async function startCount() {
     loaners.forEach(l => items.push({ id:'L-'+l.id, label:l.name, tag:l.id, type:'loaner', expected: l.status==='in'?1:0, expectedLabel: l.status==='in'?'In warehouse':'Checked out', category:l.category }));
   }
   if (areas.includes('supplies')) {
-    const supplies = await fetch('/api/supplies').then(r=>r.json());
+    const supplies = activeSupplies(await fetch('/api/supplies').then(r=>r.json()));
     supplies.forEach(s => items.push({ id:'S-'+s.id, label:s.name, tag:'supply-'+s.id, type:'supply', expected:s.quantity, expectedLabel:`${s.quantity} ${s.unit}`, unit:s.unit, category:s.category, supplyId:s.id, source:'supply_items' }));
   }
   _countSessions.inventory_count = { ownerId: _currentStaffId, areas, items, startedAt: new Date().toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}), counts:{} };
@@ -4666,6 +4921,7 @@ function openReceiveModal(orderId) {
     try {
       invItems = await fetch(order.module === 'housekeeping' ? '/api/hk-supplies' : '/api/supplies').then(r => r.json());
       if (!Array.isArray(invItems)) invItems = [];
+      invItems = invItems.filter(i => !isRemovedSupply(i) || order.items.some(it => String(it.matched_supply_id) === String(i.id)));
     } catch (e) { invItems = []; }
     const norm = v => (v || '').trim().toLowerCase();
     const sorted = [...invItems].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -4748,7 +5004,7 @@ async function renderPlaceOrderForm() {
   const body = document.getElementById('orders-body');
   // Load the relevant inventory list for matching dropdown
   const endpoint = _ordersModuleFilter === 'housekeeping' ? '/api/hk-supplies' : '/api/supplies';
-  const inventoryItems = await fetch(endpoint).then(r=>r.json());
+  const inventoryItems = activeSupplies(await fetch(endpoint).then(r=>r.json()));
   window._orderInventoryItems = inventoryItems;
   // Linen items for the optional "Linen item" tag (housekeeping orders only).
   window._orderLinenOptions = [];
