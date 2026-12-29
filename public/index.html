@@ -3880,17 +3880,22 @@ async function renderInventoryCount(gen) {
     pastHtml = `<div class="card"><div class="card-title">Past counts</div>` +
       pastCounts.slice(0,10).map(c=>{
         const variances = c.variances || 0;
-        return `<div class="row"><div class="row-main"><div class="row-title">${c.started_at} — ${_countEsc(c.areas)}</div><div class="row-sub">${c.item_count} items · ${String(c.areas).startsWith(_VAN_AREA)?'Van count':variances===0?'<span style="color: var(--green-dark)">No variances</span>':`<span style="color:var(--coral-dark)">${variances} variance${variances!==1?'s':''}</span>`}${c.performed_by?' · by <strong>'+c.performed_by+'</strong>':''}</div></div><button class="btn btn-ghost btn-sm" onclick="viewPastCount(${c.id})">View</button></div>`;
+        return `<div class="row"><div class="row-main"><div class="row-title">${c.started_at} — ${_countEsc(c.areas)}</div><div class="row-sub">${c.item_count} items · ${String(c.areas).startsWith(_VAN_AREA)?'Van count':_isStorageCount(c)?'Storage count':variances===0?'<span style="color: var(--green-dark)">No variances</span>':`<span style="color:var(--coral-dark)">${variances} variance${variances!==1?'s':''}</span>`}${c.performed_by?' · by <strong>'+c.performed_by+'</strong>':''}</div></div><button class="btn btn-ghost btn-sm" onclick="viewPastCount(${c.id})">View</button></div>`;
       }).join('') + '</div>';
   }
   document.getElementById('main-content').innerHTML = `
     <div style="font-size:15px;font-weight:600;margin-bottom:1rem"><i class="ic" data-lucide="clipboard-list"></i> Loaner &amp; Supply Counts</div>
-    ${canSeeYearEnd() ? '<div class="card"><div class="card-title">Year-end totals</div><p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Warehouse and van counts side by side, with a combined total.</p><button class="btn btn-ghost btn-full" onclick="renderYearEnd()">View year-end totals</button></div>' : ''}
+    ${canSeeYearEnd() ? '<div class="card"><div class="card-title">Year-end totals</div><p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Warehouse, storage container and van counts side by side, with a combined total.</p><button class="btn btn-ghost btn-full" onclick="renderYearEnd()">View year-end totals</button></div>' : ''}
     <div class="card">
       <div class="card-title">Van count</div>
       <p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Count the supplies in your own van. This is added to the warehouse count and never replaces it.</p>
       <button class="btn btn-primary btn-full" onclick="startVanCount()">Count my van</button>
     </div>
+    ${canCountWarehouse() ? `<div class="card">
+      <div class="card-title">Storage container count</div>
+      <p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Count only what is in the storage container. This is added to the warehouse count and never replaces it.</p>
+      <button class="btn btn-primary btn-full" onclick="startStorageCount()">Count storage container</button>
+    </div>` : ''}
     <div class="card">
       <div class="card-title">${canCountWarehouse() ? 'Warehouse count' : 'Loaner count'}</div>
       <p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Select which areas to count, then scan each item and enter the quantity you physically find.</p>
@@ -3901,7 +3906,7 @@ async function renderInventoryCount(gen) {
       </div>
       ${canCountWarehouse() ? `<div id="count-area-supplies" class="count-area-card selected" onclick="toggleCountArea('supplies')">
         <input type="checkbox" checked id="chk-supplies">
-        <div><div style="font-size:14px;font-weight:600"><i class="ic" data-lucide="wrench"></i> Supplies in the warehouse</div><div style="font-size:12px;color:var(--gray-400)">Scan item QR, enter quantity on shelf</div></div>
+        <div><div style="font-size:14px;font-weight:600"><i class="ic" data-lucide="wrench"></i> Supplies in the warehouse</div><div style="font-size:12px;color:var(--gray-400)">Enter what is on the warehouse shelves. Leave out the storage container.</div></div>
       </div>` : ''}
       <div style="margin-top:1rem"><button class="btn btn-primary btn-full" onclick="startCount()">Begin count</button></div>
     </div>
@@ -3922,6 +3927,23 @@ let _countReturnTarget = 'inventory_count';
 // writes to supply on-hand quantities, which stay warehouse-only. The year-end
 // view adds the two together.
 const _VAN_AREA = 'van: ';
+// The storage container holds warehouse stock in a second location. It gets its
+// own count record, and on-hand quantity = warehouse shelves + container.
+const _STORAGE_AREA = 'storage container';
+function _isMainCount(c) { return String(c.areas).split(', ').includes('supplies'); }
+function _isStorageCount(c) { return c.areas === _STORAGE_AREA; }
+// Newest number for each item across matching counts from the last 14 days.
+async function latestCounted(match) {
+  const get = async u => { const x = await fetch(u); if (!x.ok) throw new Error(`${u}: HTTP ${x.status}`); return x.json(); };
+  const since = _localDay(-14);
+  const recs = (await get('/api/inventory-counts')).filter(c => match(c) && String(c.created_at).slice(0, 10) >= since).sort((a, b) => a.id - b.id);
+  const out = {};
+  for (const c of await Promise.all(recs.map(c => get(`/api/inventory-counts/${c.id}`)))) {
+    const d = JSON.parse(c.details || '{}');
+    (d.van_items || d.items || []).forEach(i => { if (i.type === 'supply' && (d.counts || {}).hasOwnProperty(i.id)) out[i.id] = d.counts[i.id]; });
+  }
+  return out;
+}
 function _countEsc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 // Anyone with Maintenance checked counts a van and never replaces warehouse
 // numbers, whatever else is checked on their profile.
@@ -3933,7 +3955,7 @@ function canSeeYearEnd() { return ['admin', 'coordinator', 'supply_counts'].some
 // Reopening a count picks up items added, renamed or deleted since it began.
 // Anything already counted always stays.
 async function refreshOpenCountItems(s) {
-  if (!s || !(s.van || s.areas.includes('supplies'))) return;
+  if (!s || !(s.van || s.storage || s.areas.includes('supplies'))) return;
   let list;
   try { const res = await fetch('/api/supplies'); if (!res.ok) return; list = activeSupplies(await res.json()); } catch (e) { return; }
   if (!Array.isArray(list) || !list.length) return;
@@ -3941,7 +3963,7 @@ async function refreshOpenCountItems(s) {
   const live = new Set(list.map(x => 'S-' + x.id));
   const fresh = list.map(x => {
     const id = 'S-' + x.id;
-    const base = old.get(id) || (s.van
+    const base = old.get(id) || (s.van || s.storage
       ? { id, tag: 'supply-' + x.id, type: 'supply', supplyId: x.id }
       : { id, tag: 'supply-' + x.id, type: 'supply', supplyId: x.id, source: 'supply_items', expected: x.quantity, expectedLabel: `${x.quantity} ${x.unit}` });
     return { ...base, label: x.name, unit: x.unit, category: x.category };
@@ -3961,6 +3983,59 @@ async function startVanCount() {
     startedAt: new Date().toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }), counts: {}
   };
   renderCountInProgress();
+}
+
+async function startStorageCount() {
+  if (!canCountWarehouse()) return;
+  await startVanCount();
+  const s = _countSessions.inventory_count;
+  if (!s || !s.van) return;
+  delete s.van; s.storage = true; s.areas = [_STORAGE_AREA];
+  renderCountInProgress();
+}
+let _storageSubmitting = false;
+async function finalizeStorageCount(s) {
+  if (_storageSubmitting) return;
+  const ids = Object.keys(s.counts), n = ids.length;
+  if (!n) { notify('Enter at least one item before you submit.'); return; }
+  _storageSubmitting = true;
+  try {
+    // Read both before saving, so this count isn't mistaken for the previous one.
+    const [main, before] = await Promise.all([latestCounted(_isMainCount), latestCounted(_isStorageCount)]);
+    const payload = { areas: _STORAGE_AREA, started_at: s.startedAt, item_count: n, variances: 0,
+      details: JSON.stringify({ location: 'storage', counts: s.counts, van_items: s.items.filter(i => s.counts.hasOwnProperty(i.id)), variances: [] }),
+      performed_by: _currentStaffName, notes: (s.notes || '').trim() };
+    const res = await fetch('/api/inventory-counts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    if (!res.ok) throw new Error(`Storage count not saved (HTTP ${res.status})`);
+    clearCountDraft(s);
+    _countSessions.inventory_count = null;
+    // Shelves already counted: add the container (or the difference, on a
+    // recount). Not counted yet: leave stock alone, and the warehouse count
+    // adds the container in when it's submitted.
+    const todo = ids.filter(id => main.hasOwnProperty(id));
+    const failed = [];
+    let stock = null;
+    if (todo.length) { try { const x = await fetch('/api/supplies'); if (x.ok) stock = new Map((await x.json()).map(i => ['S-' + i.id, i])); } catch (e) { console.error(e); } }
+    for (const id of todo) {
+      const item = stock && stock.get(id), label = (s.items.find(i => i.id === id) || {}).label || id;
+      const diff = s.counts[id] - (before[id] || 0);
+      if (item && !diff) continue;
+      try {
+        if (!item) throw new Error('stock not loaded');
+        await _supplySend(`/api/supplies/${item.id}/transaction`, 'POST', { action: 'set', quantity: Math.max(0, item.quantity + diff), performed_by: _currentStaffName, notes: 'Storage container count' });
+      } catch (e) { console.error(e); failed.push(label); }
+    }
+    const later = n - todo.length;
+    document.getElementById('main-content').innerHTML = `
+      <div class="card" style="text-align:center;padding:2.5rem">
+        <div style="font-size:17px;font-weight:600;color:var(--teal)">Storage container count submitted!</div>
+        <div style="font-size:13px;color:var(--gray-700);margin-top:6px">${n} item${n !== 1 ? 's' : ''} saved and included in the warehouse total.</div>
+        ${later ? `<div style="font-size:13px;color:var(--gray-700);margin-top:6px">${later} item${later !== 1 ? 's have' : ' has'} no warehouse shelf count yet. On-hand stock will update when that count is submitted.</div>` : ''}
+        <button class="btn btn-primary" style="margin-top:1.25rem" onclick="renderInventoryCount()">Done</button>
+      </div>`;
+    if (failed.length) notify(`Count saved, but on-hand stock did not update for: ${failed.join(', ')}. Let Kristin know so it can be fixed by hand.`, 'error');
+  } catch (e) { notify('Error saving storage count — your numbers are still here. Please try again.', 'error'); console.error(e); }
+  finally { _storageSubmitting = false; }
 }
 
 let _vanSubmitting = false;
@@ -3990,7 +4065,7 @@ async function finalizeVanCount(s) {
 function renderVanCountDetail(c, details) {
   const rows = (details.van_items || details.items || []).map(i => `<div class="count-row"><div class="count-row-left"><div style="font-size:13px;font-weight:500">${_countEsc(i.label)}</div></div><div class="count-row-right"><strong style="font-size:13px">${details.counts[i.id]} ${_countEsc(i.unit)}</strong></div></div>`).join('');
   document.getElementById('main-content').innerHTML = `
-    <div style="font-size:15px;font-weight:600;margin-bottom:1rem">Van count — ${_countEsc(c.areas.slice(_VAN_AREA.length))} · ${_countEsc(c.started_at)}</div>
+    <div style="font-size:15px;font-weight:600;margin-bottom:1rem">${_isStorageCount(c) ? 'Storage container count' : 'Van count — ' + _countEsc(c.areas.slice(_VAN_AREA.length))} · ${_countEsc(c.started_at)}</div>
     ${c.notes ? `<div class="card"><div class="card-title">Note left for Kristin</div><div style="font-size:13px;white-space:pre-wrap">${_countEsc(c.notes)}</div></div>` : ''}
     <div class="card">${rows}</div><button class="btn btn-ghost" onclick="renderInventoryCount()">← Back to counts</button>`;
 }
@@ -4013,10 +4088,10 @@ async function renderYearEnd(from, to) {
     const [all, supplies] = await Promise.all([get('/api/inventory-counts'), get('/api/supplies')]);
     const day = c => String(c.created_at || '').slice(0, 10);
     const picked = all.filter(c => day(c) >= from && day(c) <= to &&
-      (String(c.areas).startsWith(_VAN_AREA) || String(c.areas).split(', ').includes('supplies'))).sort((a, b) => a.id - b.id);
+      (String(c.areas).startsWith(_VAN_AREA) || _isStorageCount(c) || _isMainCount(c))).sort((a, b) => a.id - b.id);
     const full = await Promise.all(picked.map(c => get(`/api/inventory-counts/${c.id}`)));
     const rows = new Map();
-    const row = (id, label, unit, category) => { if (!rows.has(id)) rows.set(id, { label, unit: unit || '', category: category || '', wh: null, vans: {} }); return rows.get(id); };
+    const row = (id, label, unit, category) => { if (!rows.has(id)) rows.set(id, { label, unit: unit || '', category: category || '', wh: null, st: null, vans: {} }); return rows.get(id); };
     activeSupplies(supplies).forEach(s => row('S-' + s.id, s.name, s.unit, s.category));
     const vans = [];
     full.forEach(c => {
@@ -4026,13 +4101,13 @@ async function renderYearEnd(from, to) {
       (d.van_items || d.items || []).forEach(i => {
         if (i.type !== 'supply' || !(d.counts || {}).hasOwnProperty(i.id)) return;
         const x = row(i.id, i.label, i.unit, i.category);
-        if (van) x.vans[van] = d.counts[i.id]; else x.wh = d.counts[i.id];
+        if (van) x.vans[van] = d.counts[i.id]; else if (_isStorageCount(c)) x.st = d.counts[i.id]; else x.wh = d.counts[i.id];
       });
     });
     if (_stale(gen)) return;
     vans.sort();
     const list = [...rows.values()].sort((a, b) => a.category.localeCompare(b.category) || a.label.localeCompare(b.label));
-    list.forEach(x => { x.van = Object.values(x.vans).reduce((n, q) => n + q, 0); x.total = (x.wh || 0) + x.van; });
+    list.forEach(x => { x.van = Object.values(x.vans).reduce((n, q) => n + q, 0); x.whTotal = (x.wh || 0) + (x.st || 0); x.total = x.whTotal + x.van; });
     _yearEnd = { list, vans, from, to };
     const missing = list.filter(x => x.wh === null).length;
     const cut = all.length >= 50 && day(all[all.length - 1]) >= from;
@@ -4047,12 +4122,12 @@ async function renderYearEnd(from, to) {
           <button class="btn btn-primary" onclick="downloadYearEnd()">Download for Excel</button>
         </div>
         <p style="font-size:13px;margin-top:12px">Vans included: <strong>${vans.length ? vans.map(_countEsc).join(', ') : 'none yet'}</strong></p>
-        ${missing ? `<p style="font-size:13px;color:var(--coral-dark)">${missing} item${missing !== 1 ? 's have' : ' has'} no warehouse count in these dates, so the total there is vans only.</p>` : ''}
+        ${missing ? `<p style="font-size:13px;color:var(--coral-dark)">${missing} item${missing !== 1 ? 's have' : ' has'} no warehouse shelf count in these dates, so the total leaves the shelves out.</p>` : ''}
         ${cut ? '<p style="font-size:13px;color:var(--coral-dark)">Only the 50 most recent counts can be loaded, so earlier counts in these dates may be missing.</p>' : ''}
       </div>
       <div class="card" style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px">
-        <thead><tr><th style="${td};text-align:left">Item</th><th style="${td};text-align:right">Warehouse</th><th style="${td};text-align:right">Vans</th><th style="${td};text-align:right">Total</th></tr></thead>
-        <tbody>${list.map(x => `<tr><td style="${td}">${_countEsc(x.label)} <span style="color:var(--gray-400)">${_countEsc(x.unit)}</span></td><td style="${td};text-align:right">${x.wh === null ? '<span style="color:var(--coral-dark)">Not counted</span>' : x.wh}</td><td style="${td};text-align:right">${x.van}</td><td style="${td};text-align:right;font-weight:600">${x.total}</td></tr>`).join('')}</tbody>
+        <thead><tr><th style="${td};text-align:left">Item</th><th style="${td};text-align:right">Warehouse shelves</th><th style="${td};text-align:right">Storage container</th><th style="${td};text-align:right">Warehouse total</th><th style="${td};text-align:right">Vans</th><th style="${td};text-align:right">Total</th></tr></thead>
+        <tbody>${list.map(x => `<tr><td style="${td}">${_countEsc(x.label)} <span style="color:var(--gray-400)">${_countEsc(x.unit)}</span></td><td style="${td};text-align:right">${x.wh === null ? '<span style="color:var(--coral-dark)">Not counted</span>' : x.wh}</td><td style="${td};text-align:right">${x.st ?? '–'}</td><td style="${td};text-align:right">${x.whTotal}</td><td style="${td};text-align:right">${x.van}</td><td style="${td};text-align:right;font-weight:600">${x.total}</td></tr>`).join('')}</tbody>
       </table></div>
       <button class="btn btn-ghost" onclick="renderInventoryCount()">← Back to counts</button>`;
   } catch (e) {
@@ -4065,8 +4140,8 @@ function downloadYearEnd() {
   if (!_yearEnd) return;
   const { list, vans, from, to } = _yearEnd;
   const q = v => { let s = String(v); if (typeof v === 'string' && /^[=+\-@]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
-  const lines = [['Category', 'Item', 'Unit', 'Warehouse', ...vans.map(v => 'Van - ' + v), 'Vans total', 'Total']]
-    .concat(list.map(x => [x.category, x.label, x.unit, x.wh === null ? 'Not counted' : x.wh, ...vans.map(v => x.vans[v] ?? ''), x.van, x.total]));
+  const lines = [['Category', 'Item', 'Unit', 'Warehouse shelves', 'Storage container', 'Warehouse total', ...vans.map(v => 'Van - ' + v), 'Vans total', 'Total']]
+    .concat(list.map(x => [x.category, x.label, x.unit, x.wh === null ? 'Not counted' : x.wh, x.st ?? '', x.whTotal, ...vans.map(v => x.vans[v] ?? ''), x.van, x.total]));
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.map(l => l.map(q).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
   a.download = `Year-End Supply Totals ${from} to ${to}.csv`;
@@ -4227,7 +4302,7 @@ function renderCountInProgress() {
       </div>
     </div>`;
   }
-  const countTitle = s.van ? `Van count — ${_countEsc(s.van)}` : _countReturnTarget === 'amenities_inventory' ? '<i class="ic" data-lucide="clipboard-list"></i> Amenities Count — Count in progress'
+  const countTitle = s.storage ? 'Storage Container Count' : s.van ? `Van count — ${_countEsc(s.van)}` : _countReturnTarget === 'amenities_inventory' ? '<i class="ic" data-lucide="clipboard-list"></i> Amenities Count — Count in progress'
     : _countReturnTarget === 'weekly_inventory' ? '<i class="ic" data-lucide="clipboard-list"></i> Weekly Inventory Count — Count in progress'
     : _countReturnTarget === 'store' ? '<i class="ic" data-lucide="clipboard-list"></i> Store Count — Count in progress'
     : '<i class="ic" data-lucide="clipboard-list"></i> Loaner &amp; Supply Counts — Count in progress';
@@ -4304,8 +4379,21 @@ async function finalizeCount() {
   const s = _countSessions[_countReturnTarget];
   if (!s) return;
   if (s.van) return finalizeVanCount(s);
+  if (s.storage) return finalizeStorageCount(s);
+  // Warehouse supplies: the count is shelves only, so take the container's
+  // share out of what was expected and add it back when setting stock.
+  let container = {}, countItems = s.items;
+  if (_countReturnTarget === 'inventory_count' && s.areas.includes('supplies')) {
+    try { container = await latestCounted(_isStorageCount); }
+    catch (e) { console.error(e); notify('Could not check the storage container count. Your numbers are still here, so please try again.', 'error'); return; }
+    countItems = s.items.map(i => {
+      if (i.type !== 'supply' || !container[i.id]) return i;
+      const expected = Math.max(0, i.expected - container[i.id]);
+      return { ...i, expected, expectedLabel: `${expected} ${i.unit}` };
+    });
+  }
   const variances = []; let matchCount = 0;
-  s.items.forEach(item => {
+  countItems.forEach(item => {
     const counted = s.counts.hasOwnProperty(item.id) ? s.counts[item.id] : null;
     if (item.type === 'loaner') {
       if (counted === null || counted === 0) variances.push({ label:item.label, type:'loaner', expectedLabel:item.expectedLabel, counted:'Missing' });
@@ -4316,7 +4404,7 @@ async function finalizeCount() {
     }
   });
   const totalCounted = s.items.length;
-  const payload = { areas:s.areas.join(', '), started_at:s.startedAt, item_count:totalCounted, variances:variances.length, details:JSON.stringify({counts:s.counts,items:s.items,variances}), performed_by:_currentStaffName, notes:(s.notes||'').trim() };
+  const payload = { areas:s.areas.join(', '), started_at:s.startedAt, item_count:totalCounted, variances:variances.length, details:JSON.stringify({counts:s.counts,items:countItems,variances}), performed_by:_currentStaffName, notes:(s.notes||'').trim() };
   try {
     const res = await fetch('/api/inventory-counts', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     // If the server didn't accept the count, keep it on screen to retry.
@@ -4349,7 +4437,7 @@ async function finalizeCount() {
         const endpoint = item.source === 'hk_supply' ? '/api/hk-supplies/' : '/api/supplies/';
         updateRes = await fetch(`${endpoint}${item.supplyId}/transaction`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin: _currentPin, action: 'set', quantity: counted, performed_by: _currentStaffName, notes: `Physical count (${s.areas.join(', ')})` })
+          body: JSON.stringify({ pin: _currentPin, action: 'set', quantity: counted + (item.source === 'supply_items' ? container[item.id] || 0 : 0), performed_by: _currentStaffName, notes: `Physical count (${s.areas.join(', ')})` })
         });
       }
       // A rejected or errored write here used to fail silently — the count
@@ -4445,7 +4533,7 @@ async function viewPastCount(countId, returnTarget) {
   const res = await fetch(`/api/inventory-counts/${countId}`);
   const c = await res.json();
   const details = JSON.parse(c.details||'{}');
-  if (String(c.areas||'').startsWith(_VAN_AREA)) { renderVanCountDetail(c, details); return; }
+  if (_isStorageCount(c) || String(c.areas||'').startsWith(_VAN_AREA)) { renderVanCountDetail(c, details); return; }
   renderCountReport({ ...c, variances_list: details.variances||[], matchCount: c.item_count-(details.variances||[]).length, totalCounted:c.item_count, items:details.items||[], counts:details.counts||{} });
 }
 
