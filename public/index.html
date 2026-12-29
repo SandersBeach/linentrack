@@ -3891,7 +3891,7 @@ async function renderInventoryCount(gen) {
       <p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Count the supplies in your own van. This is added to the warehouse count and never replaces it.</p>
       <button class="btn btn-primary btn-full" onclick="startVanCount()">Count my van</button>
     </div>
-    ${canCountWarehouse() ? `<div class="card">
+    ${canCountStorage() ? `<div class="card">
       <div class="card-title">Storage container count</div>
       <p style="font-size:13px;color:var(--gray-700);margin-bottom:1rem">Count only what is in the storage container. This is added to the warehouse count and never replaces it.</p>
       <button class="btn btn-primary btn-full" onclick="startStorageCount()">Count storage container</button>
@@ -3950,6 +3950,9 @@ function _countEsc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c 
 function canCountWarehouse() {
   return !userRoles.includes('maintenance');
 }
+// The container count only ever adds, so any Coordinator can do it, including
+// one who also has Maintenance checked (Chuck).
+function canCountStorage() { return canCountWarehouse() || userRoles.includes('coordinator'); }
 function canSeeYearEnd() { return ['admin', 'coordinator', 'supply_counts'].some(x => userRoles.includes(x)); }
 
 // Reopening a count picks up items added, renamed or deleted since it began.
@@ -3986,7 +3989,7 @@ async function startVanCount() {
 }
 
 async function startStorageCount() {
-  if (!canCountWarehouse()) return;
+  if (!canCountStorage()) return;
   await startVanCount();
   const s = _countSessions.inventory_count;
   if (!s || !s.van) return;
