@@ -3411,7 +3411,7 @@ async function _supplySend(url, method, body) {
   if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
-function _refreshSupplyScreen() { renderItemChanges(); renderSupplyCards(); renderLowStockCards(); renderRemovedSupplies(); }
+function _refreshSupplyScreen() { renderAlertSwitch(); renderItemChanges(); renderSupplyCards(); renderLowStockCards(); renderRemovedSupplies(); }
 
 // ── Item changes made by Coordinators ──
 // The server only accepts item changes from an admin sign-in. A Coordinator
@@ -3559,6 +3559,55 @@ async function dismissWaitingBatches() {
   _markBatchesDone(_waitingBatches.map(b => b.id)); _waitingBatches = []; renderItemChanges();
 }
 
+// ── Low-stock emails for all maintenance items at once (admin) ──
+// Flips each item's own "Send low-stock alert emails" switch. Items that were
+// already off are remembered so turning emails back on leaves those off.
+const _ALERTS_OFF_KEY = 'sbr_supply_alerts_were_off';
+function _alertOn(s) { return s.alert_on_low_stock !== 0 && s.alert_on_low_stock !== false; }
+function _savedAlertsOff() { try { const v = JSON.parse(localStorage.getItem(_ALERTS_OFF_KEY) || 'null'); return Array.isArray(v) ? v : null; } catch (e) { return null; } }
+let _alertsBusy = false;
+function renderAlertSwitch() {
+  const el = document.getElementById('supply-alert-switch');
+  if (!el || _alertsBusy) return;
+  if (!userRoles.includes('admin') || !_supplies.length) { el.innerHTML = ''; return; }
+  const on = _supplies.filter(_alertOn).length;
+  el.innerHTML = `<div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <div style="font-size:13px"><strong>Low-stock emails:</strong> ${on ? `on for ${on} of ${_supplies.length} items` : 'off for all items'}</div>
+    <div style="display:flex;gap:8px">${on ? '<button class="btn btn-ghost btn-sm" onclick="setAllSupplyAlerts(false)">Turn all off</button>' : ''}${on < _supplies.length && (!on || _savedAlertsOff()) ? '<button class="btn btn-primary btn-sm" onclick="setAllSupplyAlerts(true)">Turn back on</button>' : ''}</div></div>`;
+}
+async function setAllSupplyAlerts(on) {
+  if (_alertsBusy) return;
+  const saved = _savedAlertsOff();
+  const msg = !on ? 'Turn off low-stock emails for every maintenance item? Stock numbers and low-stock levels will not change.'
+    : saved ? 'Turn low-stock emails back on? Items that were off before will stay off.'
+    : 'Turn on low-stock emails for every maintenance item? This includes any that were off on purpose, because this device does not have that list.';
+  if (!await confirmModal(msg, { confirmLabel: on ? 'Turn on' : 'Turn off' })) return;
+  _alertsBusy = true;
+  const el = document.getElementById('supply-alert-switch');
+  let failed = 0, done = 0;
+  try {
+    await loadSupplies();
+    if (!on && !saved) { try { localStorage.setItem(_ALERTS_OFF_KEY, JSON.stringify(_supplies.filter(s => !_alertOn(s)).map(s => s.id))); } catch (e) {} }
+    const skip = new Set(on && saved ? saved : []);
+    const jobs = _supplies.filter(s => _alertOn(s) !== on && !skip.has(s.id));
+    const total = jobs.length;
+    const worker = async () => {
+      for (let s; (s = jobs.shift());) {
+        try { await _supplySend(`/api/supplies/${s.id}`, 'PUT', { name: s.name, category: s.category, unit: s.unit, low_stock_threshold: s.low_stock_threshold, alert_on_low_stock: on }); }
+        catch (e) { console.error(e); failed++; }
+        if (el) el.innerHTML = `<div class="card" style="font-size:13px">Updating ${++done} of ${total}. Please keep this page open.</div>`;
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    if (on && !failed) { try { localStorage.removeItem(_ALERTS_OFF_KEY); } catch (e) {} }
+    await loadSupplies();
+  } catch (e) { console.error(e); failed = failed || 1; }
+  _alertsBusy = false;
+  _refreshSupplyScreen();
+  if (failed) notify('Some items did not update. Please tap the button again to finish.', 'error');
+  else notify(on ? 'Low-stock emails are back on.' : 'Low-stock emails are off for all maintenance items.', 'ok');
+}
+
 async function removeSupplyItem(id) {
   const item = _supplies.find(s => s.id === id); if (!item) return;
   if (canRequestItemChanges()) { queueItemChange({ op: 'delete', id, was: item.name }); return; }
@@ -3595,6 +3644,7 @@ async function renderSupplyScan(gen) {
       ${canEditItems()?`<button class="btn btn-primary btn-sm" onclick="showAddSupplyModal()">+ Add Item</button>`:''}
     </div>
     <div id="item-changes"></div>
+    <div id="supply-alert-switch"></div>
     <div class="subtab-bar">
       <button class="subtab active" id="st-inventory" onclick="supplySubtab('inventory')">Inventory</button>
       <button class="subtab" id="st-log" onclick="supplySubtab('log')">Activity Log</button>
@@ -3609,6 +3659,7 @@ async function renderSupplyScan(gen) {
   await loadWaitingBatches();
   if (_stale(gen)) return;
   renderItemChanges();
+  renderAlertSwitch();
 }
 
 function supplySubtab(tab) {
@@ -3685,7 +3736,7 @@ function showAddSupplyModal() {
   document.getElementById('supply-init-qty').value = 0;
   document.getElementById('supply-qty-row').style.display = 'block';
   document.getElementById('supply-alert-row').style.display = 'flex';
-  document.getElementById('supply-alert-toggle').checked = true;
+  document.getElementById('supply-alert-toggle').checked = !_supplies.length || _supplies.some(_alertOn); // stays off while emails are paused
   const cats = [...new Set(_supplies.map(s=>s.category))].sort();
   document.getElementById('supply-cat-list').innerHTML = cats.map(c=>`<option value="${c}">`).join('');
   document.getElementById('modal-supply-item').dataset.target = 'supply';
